@@ -8,7 +8,7 @@
 
 下面以 8192×8192×5120 为例。launcher 选 `ceil(tiles/256) × (MTILE+64) × NTILE` 最小的 tile，对这个 shape 选中的是 256×256，即 `launch_wg<16, 4>`（MSUB=16，NSUB=4）。图 1 中的映射是照代码逻辑写脚本模拟出来的，1024 个 tile 每个都恰好被算一次。模拟脚本是临时文件 `/tmp/mbs_tile_map.py`，不在仓库里，用法是 `python3 /tmp/mbs_tile_map.py 8192x5120`。
 
-![图 1：输出矩阵 C 的 tile 怎样分到 256 个 CU，以及一个 tile 内部的 MSUB×NSUB 子块](./images/M_sub_n_sub.svg)
+![图 1：输出矩阵 C 的 tile 怎样分到 256 个 CU，以及一个 tile 内部的 MSUB×NSUB 子块](../images/M_sub_n_sub.svg)
 
 图 1 两边画的都是输出矩阵 C，没有画 A 和 B：
 
@@ -17,7 +17,7 @@
 
 A、B 和 C 的对应关系见图 2。B 在内存里按 `[N, K]` 存放，图里画的是它的转置 Bᵀ（K×N），这样 Bᵀ 的每一列正好对着 C 的同一列。
 
-![图 2：C 的 tile 和子块分别用到 A、B 的哪部分](./images/M_sub_n_sub_abc.svg)
+![图 2：C 的 tile 和子块分别用到 A、B 的哪部分](../images/M_sub_n_sub_abc.svg)
 
 - **左边：** C 的一个 tile 只用到 A 的对应 256 行和 B 的对应 256 行，而且都要走完整个 K。WG 9 的第一个 tile 要读 A 的第 1280–1535 行和 B 的第 0–255 行。
 - **右边：** K 循环每次只取 256 个 K，叫一个 stage。这一段 A 按 16 行一片切成 16 个片段，4 个 wave 通过 LDS 共用。这一段 B 也切成 16 个片段，每个 wave 只拿自己的 4 个。子块 `acc[mi][ni]` 就是第 mi 个 A 片段乘第 ni 个 B 片段，结果累加进去。
@@ -123,9 +123,9 @@ t.n0 = (id % (GROUP_M * num_n)) / gsize * NTILE + wave * WNTILE;
 
 下面两张图对比这一步重排的作用。两张图都画 C 的 32 × 32 个 tile：蓝色是 XCD 1 第 0 轮的 32 个工作组，浅蓝是 XCD 1 后 3 轮的 tile，橙色是 WG 9 的 4 个 tile，格里写着第几轮。
 
-![图 3a：优化前，不做 XCD 重排：XCD 1 第 0 轮的 32 个工作组散在 m1、m5 两行，WG 9 每轮往下移 8 行](./images/M_sub_n_sub_xcd_before.svg)
+![图 3a：优化前，不做 XCD 重排：XCD 1 第 0 轮的 32 个工作组散在 m1、m5 两行，WG 9 每轮往下移 8 行](../images/M_sub_n_sub_xcd_before.svg)
 
-![图 3b：优化后，按 XCD 重排编号：XCD 1 第 0 轮挤在 m4–m7 × n0–n7 一块，WG 9 每轮往右移 8 列（图 1 左半边的放大版）](./images/M_sub_n_sub_xcd_after.svg)
+![图 3b：优化后，按 XCD 重排编号：XCD 1 第 0 轮挤在 m4–m7 × n0–n7 一块，WG 9 每轮往右移 8 列（图 1 左半边的放大版）](../images/M_sub_n_sub_xcd_after.svg)
 
 不重排时（图 3a），编号直接进第 446–451 行。硬件把相邻的编号轮流派给 8 个 XCD，所以每个 XCD 拿到的是隔 8 取 1 的编号：XCD 1 第 0 轮的 32 个 tile 散在 m1、m5 两行 × 隔一列的 16 列上，这个 XCD 的 L2 要装 2 条 A + 16 条 B = 18 条（每条 256 行 × K）。重排后（图 3b），同样 32 个 tile 挤成 4 × 8 一块，只要 4 条 A + 8 条 B = 12 条，同一份 A、B 在 L2 里被更多工作组复用。
 
@@ -135,7 +135,7 @@ t.n0 = (id % (GROUP_M * num_n)) / gsize * NTILE + wave * WNTILE;
 - ② 只做重排（第 444–445 行）：先把编号换成 `id' = (id % 8)·128 + id / 8`，再直接按行主序摆。
 - ③ 重排 + 分组（第 444–451 行）：kernel 实际的排法。
 
-![图 3c：tile 编号在重排、分组前后的排法。①按行主序；②只做重排；③重排 + 分组。颜色是第几轮，深蓝是编号 0–31](./images/M_sub_n_sub_ids.svg)
+![图 3c：tile 编号在重排、分组前后的排法。①按行主序；②只做重排；③重排 + 分组。颜色是第几轮，深蓝是编号 0–31](../images/M_sub_n_sub_ids.svg)
 
 对照三块，两步各做了什么就很清楚：
 
@@ -175,7 +175,7 @@ t.n0 = (id % (GROUP_M * num_n)) / gsize * NTILE + wave * WNTILE;
 
 **分组改的是先后顺序。** 分不分组，每个 XCD 四轮一共算的都是同一批 tile。以 8192×8192 为例，XCD 重排后 XCD 1 拿到编号 128 到 255；不分组时直接按行排（m-tile = 编号 / 32，n-tile = 编号 % 32），这 128 个编号也正好是 m4 到 m7 这 4 整行。变的只是哪些 tile 排在同一轮里一起算。图 3d 把 XCD 1 这条带里每个 tile 是第几轮算的标了出来：
 
-![图 3d：分组改的是先后顺序：XCD 1 这条带里每个 tile 是第几轮算的；分组时每轮 4 行 × 8 列，不分组时每轮 1 行 × 32 列](./images/M_sub_n_sub_group.svg)
+![图 3d：分组改的是先后顺序：XCD 1 这条带里每个 tile 是第几轮算的；分组时每轮 4 行 × 8 列，不分组时每轮 1 行 × 32 列](../images/M_sub_n_sub_group.svg)
 
 - **分组时，条带竖着切成 4 块。** 每轮算 4 行 × 8 列，第 0 轮要读 m4–m7 的 4 条 A 和 n0–n7 的 8 条 B，共 12 条，每条 B 被同一列的 4 个工作组共用。
 - **不分组时，条带横着切成 4 条。** 每轮算 1 行 × 32 列，第 0 轮只要 m4 这 1 条 A，却要 n0–n31 全部 32 条 B，共 33 条，每条 B 只有 1 个工作组用。
@@ -458,7 +458,7 @@ load 一发出去，SQ 就只在这个 wave 的计数器上记一笔，接着发
 
 下面的时序图把这个过程和 MFMA 的发射放在一起画：
 
-![图 4：一条 load 从发出到能用的时序](./images/M_sub_n_sub_issue.svg)
+![图 4：一条 load 从发出到能用的时序](../images/M_sub_n_sub_issue.svg)
 
 读法：
 

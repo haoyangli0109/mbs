@@ -1,0 +1,36 @@
+1. 每个 SIMD 的 MFMA 管线
+   SIMD 0: 16 个 wave（最多同时 3 个），10,240 条 MFMA，活跃 814,820 周期，MFMA 忙 20.1%
+   SIMD 1: 16 个 wave（最多同时 3 个），10,240 条 MFMA，活跃 814,848 周期，MFMA 忙 20.1%
+   SIMD 2: 16 个 wave（最多同时 3 个），10,240 条 MFMA，活跃 814,852 周期，MFMA 忙 20.1%
+   SIMD 3: 16 个 wave（最多同时 3 个），10,240 条 MFMA，活跃 814,788 周期，MFMA 忙 20.1%
+
+2. wave 的时间花在哪（64 个 wave 合计，平均每个 wave 141,235 周期）
+   等 vmcnt（全局内存）                   45,442   32.2%
+   发全局读                            25,406   18.0%
+   等 barrier                       15,240   10.8%
+   向量指令                            13,362    9.5%
+   发 LDS 读                          9,445    6.7%
+   发 LDS 写                          8,697    6.2%
+   MFMA                             7,586    5.4%
+   等 lgkmcnt（LDS、标量读）               7,245    5.1%
+   标量指令                             3,889    2.8%
+   发全局写                             2,838    2.0%
+   空档（没有指令可发）                       1,886    1.3%
+   分支                                 169    0.1%
+   开头和结尾                               30    0.0%
+
+3. 等得最久的 s_waitcnt / s_barrier（按源码行）
+   等 vmcnt（全局内存）          lhy.h:46        23,244 周期/wave  reinterpret_cast<i32x4*>(sA)[tid] = a0;
+   等 barrier              amd_device_functions.h:692       15,240 周期/wave  
+   等 vmcnt（全局内存）          lhy.h:50        14,858 周期/wave  reinterpret_cast<uint32_t*>(sS)[tid] = s;
+   等 lgkmcnt（LDS、标量读）     common.h:34         5,022 周期/wave  return __builtin_amdgcn_mfma_scale_f32_16x16x128_f8f6f4(a8, b8, 
+   等 vmcnt（全局内存）          lhy.h:48         4,535 周期/wave  reinterpret_cast<i32x4*>(sB)[tid] = b0;
+   等 lgkmcnt（LDS、标量读）     amd_device_functions.h:691        2,131 周期/wave  
+
+4. stall 最多的其他指令（按源码行）
+   lhy.h:44        13,437 周期/wave  global_load_dword                        const uint32_t s = *reinterpret_cast<const uint32_t*>(gS + k / 3
+   common.h:34         8,264 周期/wave  s_nop,v_accvgpr_mov_b32,v_accvgpr_write_ return __builtin_amdgcn_mfma_scale_f32_16x16x128_f8f6f4(a8, b8, 
+   lhy.h:42         4,935 周期/wave  global_load_dwordx4                      const i32x4 b0 = *reinterpret_cast<const i32x4*>(gB + k / 2);
+   lhy.h:40         2,760 周期/wave  global_load_dwordx4,v_accvgpr_read_b32,v const i32x4 a0 = *reinterpret_cast<const i32x4*>(gA + k / 2);
+   lhy.h:83         2,648 周期/wave  global_store_short,v_accvgpr_read_b32,v_ p.C[(size_t)rc * p.N + rcol] = __float2bfloat16(acc[mi][ni][i]);
+   lhy.h:66         2,473 周期/wave  ds_read_u8                               const int bs = sS[(rb+BM)*4+g];

@@ -103,6 +103,8 @@ __global__ __launch_bounds__(256) void gemm_v0_naive(Problem p)
 
 每个 workgroup 算 128×128 的输出，256 个线程分成 4 个 wave，排成 2×2，每个 wave 算 64×64，也就是 4×4 个 16×16 的 MFMA 块。K 方向每步走 128，正好是一条 MFMA 的 K，所以一步里每个 wave 发 16 条 MFMA，一共走 40 步。grid 是 64×64 = 4,096 个 workgroup，不是常驻型 kernel。
 
+关于 block（workgroup）和 CU：一个 block 不会拆到多个 CU；一个 CU 倒可以同时驻留多个 block（资源够的话）。因此 grid 里若只有一个 block（例如调试时写成 `<<<dim3(1,1), ...>>>`），其它 CU 无活可干——这不是「整题压给一个 CU」，而是「只起了一个 block，只干这一块 tile 的活」。若改写 kernel 让单 block 内部循环扫完整张矩阵，整题能算完，但这次 dispatch 仍然基本只有一个 CU 在工作，整卡会闲着。
+
 这些都是第一版最自然的写法：LDS 照搬显存的布局，scale 要用的时候才去读，一步 K 就是“拷贝 → barrier → 计算 → barrier”，结果算完直接写出去。
 
 > 练习：先别往下看。你觉得这几个写法里，哪个最拖后腿？把你的排序记下来，看完 profile 再对答案。
@@ -141,7 +143,7 @@ Function Name: _ZN2v013gemm_v0_naiveE7Problem
     LDS Size [bytes/block]: 16384
 ```
 
-编译器把 64 个累加用的 float 放进了 AGPR，加上 73 个 VGPR，每个 SIMD 只能驻留 3 个 wave。也就是说，每个 CU 同时跑 3 个 workgroup；LDS 只用了 16 KB，不是限制因素。没有 spill。
+编译器把 64 个累加用的 float 放进了 AGPR，加上 73 个 VGPR，每个 SIMD 只能驻留 3 个 wave。也就是说，每个 CU 同时跑 3 个 workgroup；LDS 只用了 16 KB，不是限制因素。没有 spill。占用率是什么、对 v0 的速度影响多大，见 4.4 节的实测。
 
 再看汇编（`make asm`，主循环在 `.LBB0_5`）。下面是一步 K 里最关键的几段：
 
@@ -249,11 +251,11 @@ python3 att_summary.py v0_att/ui_output_agent_*_dispatch_* v0_naive.h common.h
    v0_naive.h:199        8,336 周期/wave  global_load_dword ...   *reinterpret_cast<const uint32_t*>(p.B + ...
 ```
 
-![图 1：v0 的 wave 时间分配](./images/lab_v0_wave_time.svg)
+![图 1：v0 的 wave 时间分配](../images/lab_v0_wave_time.svg)
 
 图 1：v0 每个 wave 的时间分配。紫色是在等全局内存，深灰是发全局读，蓝色的 MFMA 只占 2.4%。
 
-![图 2：v0 在 SIMD 0 上的时间线](./images/lab_v0_timeline.svg)
+![图 2：v0 在 SIMD 0 上的时间线](../images/lab_v0_timeline.svg)
 
 图 2：SIMD 0 上约两步 K 的时间线。最上面是 MFMA 管线，浅红是空着；下面三行是同时驻留的 3 个 wave。每一步 K 都先有一串等全局内存的“梳齿”，也就是拷贝循环的 8 次往返；接着是一大段 MFMA 前的等待。3 个 wave 轮流在等，MFMA 管线大部分时间空着。
 
@@ -539,3 +541,26 @@ load 指令上的 stall 是“发不出去”，地址队列满了；`s_waitcnt`
 | 在等（vmcnt、vmcnt + lgkmcnt、barrier、lgkmcnt 加起来） | 71.8% | `SQ_WAIT_ANY` 76% |
 
 对得上，说明追的这一个 CU 有代表性，可以拿它的细节来推整个 kernel。
+
+### 4.4 占用率（occupancy）
+
+**是什么。** 占用率是一个 SIMD 上同时驻留几个 wave。驻留的 wave 已经分到了槽位和自己那一段寄存器，随时可以发指令。`make resources` 里的 `Occupancy [waves/SIMD]: 3` 和 `.s` 里的 `; Occupancy: 3` 是同一个数，硬件最多 8 个。v0 每个 wave 要 144 行向量寄存器，512 ÷ 144 只够 3 个，LDS 和槽位都还有富余；一个 CU 有 4 个 SIMD，所以同时是 12 个 wave、3 个 workgroup。寄存器怎么分见 [`att_columns.md`](./att_columns.md) 4.4 节。
+
+**为什么重要。** 一个 wave 在等显存时发不了指令，调度器就从同一个 SIMD 上其他驻留的 wave 里挑一个能发的。每个 wave 有自己的寄存器，换着发没有开销，所以驻留的越多，越可能有 wave 准备好。v0 的 wave 有 76% 的时间在等（2.4 节），只有 3 个 wave 时经常三个一起等，MFMA 管线就空着（图 2）。
+
+**实测。** 同一个 kernel，只改占用率，在空闲的卡上每档跑两次，都对拍通过：
+
+- 1 个 wave/SIMD：1,961 µs；
+- 2 个：1,211 µs；
+- 3 个（v0 原样）：1,000 µs；
+- 4 个：857 µs。编译器把累加器从 AGPR 挪进 VGPR，合计正好 128 行，没有溢出；
+- 5 个：1,526 µs。每个 wave 只剩 96 行，35 个寄存器溢出到显存（每个 lane 136 字节）。
+
+1 和 2 是启动时多申请 LDS 压出来的：`<<<grid, 256, extra>>>` 的第三个参数给 81,920 或 49,152 字节，每个 workgroup 就占 96 KB 或 64 KB，一个 CU 的 160 KB 只放得下 1 个或 2 个，机器码不变。4 和 5 是在 kernel 上加 `__attribute__((amdgpu_waves_per_eu(N, N)))`，让编译器把寄存器压到够放 N 个。
+
+**怎么读这组数。**
+
+- 占用率越高，越能藏住等待，但收益越来越小：1 → 2 快 38%，2 → 3 快 17%，3 → 4 快 14%。
+- 它不是白来的。每多放一个 wave，每个 wave 分到的寄存器就少一些；放不下就溢出到显存，反而更慢。
+- `Occupancy: 3` 是编译时按寄存器和静态 LDS 算的上限。运行时多申请了 LDS，或者 workgroup 不够多，实际驻留的会更少。
+- 它只是藏延迟的一种办法。MBS 一个 wave 就用满 512 行，每个 SIMD 只放 1 个，却比 v0 快 5.7 倍：它让一个 wave 自己提前发出很多 load，和 MFMA 重叠。v0 每发一次 load 就停下来等，只能靠别的 wave 填空档，所以占用率对它影响很大。4 个 wave 能快 14%，但拷贝循环每圈都等的根本问题还在，还是要按 2.6 节先修第 1 条。

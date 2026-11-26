@@ -8,6 +8,17 @@
 // launches. For profiler runs use --warmup-ms 0 --iters 2 --check 0.
 #include "common.h"
 #include "v0_naive.h"
+#include "v1_512.h"
+#include "tmp.h"
+#include "lhy.h"
+#include "lhy_v2_bk256.h"
+#include "lhy_v3_scale_shuffle.h"
+#include "lhy_v3_scale_shuffle_ref.h"
+#include "lhy_v4_lds_swizzle.h"
+#include "lhy_v5_lds_dma.h"
+#include "lhy_v6_b_shuffle_vgpr.h"
+#include "lhy_v7_b_shuffle_swizzle_a.h"
+#include "tmp_lhy.h"
 
 #include <chrono>
 #include <cmath>
@@ -36,6 +47,39 @@ struct Version {
 
 static const Version kVersions[] = {
     {"v0", v0::launch, v0::BM, v0::BN, v0::BK},
+    {"v1_256", v0::launch_v1_256, v0::BM, v0::BN, v0::BK},
+    {"v1_512", v1_512::launch, v1_512::BM, v1_512::BN, v1_512::BK},
+    {"lhy", lhy::launch, lhy::BM, lhy::BN, lhy::BK},
+    {"lhy_shuffle_scale", lhy::launch_shuffle_scale, lhy::BM, lhy::BN, lhy::BK},
+    {"lhy_swz_a_shuf_b", lhy::launch_swizzle_a_shuffle_b, lhy::BM, lhy::BN, lhy::BK},
+    {"lhy_bk256", lhy::launch_bk256, lhy::BM, lhy::BN, lhy::BK2},
+    {"lhy_bk256_dma", lhy::launch_bk256_dma, lhy::BM, lhy::BN, lhy::BK2},
+    {"lhy_v2_bk256", lhy_v2::launch, lhy_v2::BM, lhy_v2::BN, lhy_v2::BK},
+    {"lhy_v3_scale_shuffle", lhy_v3_scale_shuffle::launch, lhy_v3_scale_shuffle::BM,
+     lhy_v3_scale_shuffle::BN, lhy_v3_scale_shuffle::BK},
+    {"lhy_v3_ref", lhy_v3_ref::launch, lhy_v3_ref::BM, lhy_v3_ref::BN, lhy_v3_ref::BK},
+    {"lhy_v4_lds_swizzle", lhy_v4::launch, lhy_v4::BM, lhy_v4::BN, lhy_v4::BK},
+    {"lhy_v5_lds_dma", lhy_v5::launch, lhy_v5::BM, lhy_v5::BN, lhy_v5::BK},
+    {"lhy_v6_b_shuffle_vgpr", lhy_v6_b_shuffle_vgpr::launch, lhy_v6_b_shuffle_vgpr::BM,
+     lhy_v6_b_shuffle_vgpr::BN, lhy_v6_b_shuffle_vgpr::BK},
+    {"lhy_v7_b_shuffle_swizzle_a", lhy_v7_b_shuffle_swizzle_a::launch,
+     lhy_v7_b_shuffle_swizzle_a::BM, lhy_v7_b_shuffle_swizzle_a::BN,
+     lhy_v7_b_shuffle_swizzle_a::BK},
+    {"v0_ctl", tmp::launch<0>, v0::BM, v0::BN, v0::BK},
+    {"v0_batch", tmp::launch<1>, v0::BM, v0::BN, v0::BK},
+    {"v0_batch_x4", tmp::launch<2>, v0::BM, v0::BN, v0::BK},
+    {"lhy_ctl", tmp_lhy::launch<0, 0>, lhy::BM, lhy::BN, lhy::BK},
+    {"lhy_asm", tmp_lhy::launch<1, 0>, lhy::BM, lhy::BN, lhy::BK},
+    {"lhy_pf", tmp_lhy::launch<0, 1>, lhy::BM, lhy::BN, lhy::BK},
+    {"lhy_asm_pf", tmp_lhy::launch<1, 1>, lhy::BM, lhy::BN, lhy::BK},
+    {"lhy_asm2", tmp_lhy::launch<2, 0>, lhy::BM, lhy::BN, lhy::BK},
+    {"lhy_asm2_pf", tmp_lhy::launch<2, 1>, lhy::BM, lhy::BN, lhy::BK},
+    {"lhy_sc4", tmp_lhy::launch<0, 0, 4>, lhy::BM, lhy::BN, 4 * lhy::BK},
+    {"lhy_asm2_sc4", tmp_lhy::launch<2, 0, 4>, lhy::BM, lhy::BN, 4 * lhy::BK},
+    {"lhy_asm2_pf_sc4", tmp_lhy::launch<2, 1, 4>, lhy::BM, lhy::BN, 4 * lhy::BK},
+    {"lhy_ss", tmp_lhy::launch<0, 0, 0>, lhy::BM, lhy::BN, lhy::BK},
+    {"lhy_asm2_ss", tmp_lhy::launch<2, 0, 0>, lhy::BM, lhy::BN, lhy::BK},
+    {"lhy_asm2_pf_ss", tmp_lhy::launch<2, 1, 0>, lhy::BM, lhy::BN, lhy::BK},
 };
 
 static double fp4_value(int code)
@@ -108,7 +152,48 @@ int main(int argc, char** argv)
     HIP_CHECK(hipMemcpy(dAs, As.data(), As.size(), hipMemcpyHostToDevice));
     HIP_CHECK(hipMemcpy(dBs, Bs.data(), Bs.size(), hipMemcpyHostToDevice));
     HIP_CHECK(hipMemset(dC, 0xff, size_t(M) * N * 2));
-    const Problem p{M, N, K, dA, dB, dAs, dBs, dC};
+    uint8_t *dAs_s = nullptr, *dBs_s = nullptr;
+    if (M % 128 == 0 && N % 128 == 0 && K % 128 == 0) {
+        std::vector<uint8_t> As_s(As.size()), Bs_s(Bs.size());
+        shuffle_scales(As.data(), As_s.data(), M, K);
+        shuffle_scales(Bs.data(), Bs_s.data(), N, K);
+        HIP_CHECK(hipMalloc(&dAs_s, As_s.size()));
+        HIP_CHECK(hipMalloc(&dBs_s, Bs_s.size()));
+        HIP_CHECK(hipMemcpy(dAs_s, As_s.data(), As_s.size(), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dBs_s, Bs_s.data(), Bs_s.size(), hipMemcpyHostToDevice));
+    }
+    uint8_t* dB_s = nullptr;
+    if (N % 16 == 0 && K % 32 == 0) {
+        std::vector<uint8_t> B_s(B.size());
+        lhy::shuffle_b_lhy(B.data(), B_s.data(), N, K);
+        HIP_CHECK(hipMalloc(&dB_s, B_s.size()));
+        HIP_CHECK(hipMemcpy(dB_s, B_s.data(), B_s.size(), hipMemcpyHostToDevice));
+    }
+    uint8_t *dAs_p = nullptr, *dBs_p = nullptr;
+    uint8_t *dAs_v3 = nullptr, *dBs_v3 = nullptr;
+    uint8_t* dB_v6 = nullptr;
+    if (M % 128 == 0 && N % 128 == 0 && K % 256 == 0) {
+        std::vector<uint8_t> As_p(As.size()), Bs_p(Bs.size());
+        lhy_v3_ref::shuffle_scale_a(As.data(), As_p.data(), M, K);
+        lhy_v3_ref::shuffle_scale_b(Bs.data(), Bs_p.data(), N, K);
+        HIP_CHECK(hipMalloc(&dAs_p, As_p.size()));
+        HIP_CHECK(hipMalloc(&dBs_p, Bs_p.size()));
+        HIP_CHECK(hipMemcpy(dAs_p, As_p.data(), As_p.size(), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dBs_p, Bs_p.data(), Bs_p.size(), hipMemcpyHostToDevice));
+        std::vector<uint8_t> As_v3(As.size()), Bs_v3(Bs.size());
+        lhy_v3_scale_shuffle::shuffle_a_scale(As.data(), As_v3.data(), M, K);
+        lhy_v3_scale_shuffle::shuffle_b_scale(Bs.data(), Bs_v3.data(), N, K);
+        HIP_CHECK(hipMalloc(&dAs_v3, As_v3.size()));
+        HIP_CHECK(hipMalloc(&dBs_v3, Bs_v3.size()));
+        HIP_CHECK(hipMemcpy(dAs_v3, As_v3.data(), As_v3.size(), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dBs_v3, Bs_v3.data(), Bs_v3.size(), hipMemcpyHostToDevice));
+        std::vector<uint8_t> B_v6(B.size());
+        lhy_v6_b_shuffle_vgpr::shuffle_b(B.data(), B_v6.data(), N, K);
+        HIP_CHECK(hipMalloc(&dB_v6, B_v6.size()));
+        HIP_CHECK(hipMemcpy(dB_v6, B_v6.data(), B_v6.size(), hipMemcpyHostToDevice));
+    }
+    const Problem p{M, N, K, dA, dB, dAs, dBs, dC, dAs_s, dBs_s, dB_s, dAs_p, dBs_p, dAs_v3,
+                    dBs_v3, dB_v6};
 
     ver->launch(p, nullptr);
     HIP_CHECK(hipGetLastError());
@@ -163,6 +248,14 @@ int main(int argc, char** argv)
     HIP_CHECK(hipFree(dB));
     HIP_CHECK(hipFree(dAs));
     HIP_CHECK(hipFree(dBs));
+    HIP_CHECK(hipFree(dAs_s));
+    HIP_CHECK(hipFree(dBs_s));
+    HIP_CHECK(hipFree(dB_s));
+    HIP_CHECK(hipFree(dAs_p));
+    HIP_CHECK(hipFree(dBs_p));
+    HIP_CHECK(hipFree(dAs_v3));
+    HIP_CHECK(hipFree(dBs_v3));
+    HIP_CHECK(hipFree(dB_v6));
     HIP_CHECK(hipFree(dC));
     return 0;
 }

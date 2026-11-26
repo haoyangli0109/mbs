@@ -1,6 +1,6 @@
 # 数据格式与三种布局
 
-> 整理于 2026-11-01，针对 `kernel/gemm_a4w4.hip`（提交 `80614af`）。代码片段取自中文注释版 [`docs/gemm_a4w4_annotated.hip`](./gemm_a4w4_annotated.hip)，它的代码和原文件逐字相同，每段都同时给出两个文件里的行号。图由 [`scripts/draw_layout_figs.py`](../scripts/draw_layout_figs.py) 生成，图里的 lane 号和偏移都是用 kernel 里的公式算出来的。
+> 整理于 2026-11-01，针对 `kernel/gemm_a4w4.hip`（提交 `80614af`）。代码片段取自中文注释版 [`docs/gemm_a4w4_annotated.hip`](./gemm_a4w4_annotated.hip)，它的代码和原文件逐字相同，每段都同时给出两个文件里的行号。图由 [`scripts/draw_layout_figs.py`](../../scripts/draw_layout_figs.py) 生成，图里的 lane 号和偏移都是用 kernel 里的公式算出来的。
 
 这个 kernel 计算 `out[M, N] = dequant(A) @ dequant(B)^T`，输出 bf16。A 是激活 `[M, K]`，B 是权重 `[N, K]`，都是 MXFP4 格式：每个数 4 bit，沿 K 每 32 个数共用一个 8 bit 的 E8M0 scale。
 
@@ -21,7 +21,7 @@ kernel 的三个输入（A、B、scale）在显存里各用一种布局。原因
 
 ## 1. MXFP4：4 bit 的数，加上每 32 个一个的 scale
 
-![图 1：A 的一行在显存里怎么放；放大一个字节和一个 scale](./images/kernel_intro_mxfp4.svg)
+![图 1：A 的一行在显存里怎么放；放大一个字节和一个 scale](../images/kernel_intro_mxfp4.svg)
 
 ### 1.1 fp4（e2m1）
 
@@ -154,7 +154,7 @@ offset = threadIdx.x * 4096;  // 同样每个 lane 读 4 B，64 个 lane 却落�
 
 kernel 只用一条矩阵指令 `v_mfma_scale_f32_16x16x128_f8f6f4`：算 16×16 的输出，K = 128，fp32 累加，并乘上 E8M0 scale。指令规定了一个 wave 的 64 个 lane 各提供哪一块数据、各拿到哪几个结果，如图 2：
 
-![图 2：一条 MFMA 里每个 lane 提供哪一块 A、B，得到哪几个输出](./images/kernel_intro_mfma.svg)
+![图 2：一条 MFMA 里每个 lane 提供哪一块 A、B，得到哪几个输出](../images/kernel_intro_mfma.svg)
 
 - **A 操作数**：16 行 × 128 个 K。按 K 切成 4 块，每块 32 个 fp4，即 16 B。lane L 提供第 L%16 行的第 L/16 块。图 2 左边每格里的数字就是 lane 号：第 0 列（K 0–31）是 lane 0–15，第 1 列是 lane 16–31，依此类推。
 - **B 操作数**：排法和 A 一样。B 在显存里是 `[N, K]`，它的第 n 行对应输出的第 n 列。图 2 上方为了和输出对齐，把它画成转置（只有图 2 这么画；图 4 按 B 在显存里的样子画，K 朝右）。
@@ -205,7 +205,7 @@ wg kernel 调用 MFMA 时把两个操作数换了位置：B 片段在第一个�
 
 假设 A 是行主序，每个 lane 按 MFMA 的需要直接去显存读。第 kc 步（K 从 128·kc 到 128·kc+127），lane L 要读从 `A + (m0 + L%16)·K/2 + kc·64 + (L/16)·16` 开始的 16 B。图 3 左边画的就是这条指令碰到的地址：
 
-![图 3：同样读 1 KB，行主序的 A 和预重排的 B 碰到的 cache line](./images/kernel_intro_direct_read.svg)
+![图 3：同样读 1 KB，行主序的 A 和预重排的 B 碰到的 cache line](../images/kernel_intro_direct_read.svg)
 
 按第 2 节的标准，看这 64 个地址合起来碰到几条 cache line：
 
@@ -257,7 +257,7 @@ B 是权重，推理前就固定了，可以离线任意重排。先说清楚 B 
 
 从 ② 到 ③，变的是数据在显存里的先后，不是画法：重排前同一个 B 行的 8 块连续（② 的一行），重排后同一块的 16 个 B 行连续（③ 的两行）。这就是后面 4.1 节说的"转置"。
 
-![图 4：B 的 16×16 预重排：一个 wave 读哪 8 份 B；放大其中 2 KB，对比重排前后它在显存里的先后顺序和占的 cache line](./images/kernel_intro_b_layout.svg)
+![图 4：B 的 16×16 预重排：一个 wave 读哪 8 份 B；放大其中 2 KB，对比重排前后它在显存里的先后顺序和占的 cache line](../images/kernel_intro_b_layout.svg)
 
 - **① 每个 wave 读哪些 B。** 一个 stage 里，wave w 读 B 的第 64w 到 64w+63 行、这个 stage 的 256 个 K，共 8 KB（3.3 节）。按 16 行一组切成 4 组（ni = 0..3），每组再按 K 切成前后两段（h = 0、1），一共 8 份。每份 16 行 × 64 B = 1 KB，是一条 MFMA 的 B 操作数，用一条 load 读。格里的 k = 2·ni + h 是这 8 条 load 的发射顺序。
 - **② 重排前：B 在显存里是行主序 `[N, K/2]`。** 第 n 行的 K/2 个字节连续放，下一行紧跟在后面，所以相邻两行在显存里隔 K/2 字节。一行在一个 stage 里是 128 B，正好一条 cache line，就是 ② 的一行。格里的数字是读这 16 B 的 lane：按 MFMA 的规定（图 2），lane L 要第 L%16 行的第 L/16 个 16 B。k = 0 这条 load 要 16 行里每行的前 64 B（粗框），落在 16 条不同的 cache line 上；后一半是 k = 1 的，紧接着再把这 16 条访问一遍。
@@ -286,7 +286,7 @@ B 是权重，推理前就固定了，可以离线任意重排。先说清楚 B 
 
 图 5 以 K = 512 为例画一组 16 行：一行 256 B = 16 格（两个 stage），16 行共 4 KB。每格写着"行.格"，颜色表示第几格，画的每一行是连续的 256 B。
 
-![图 5：16 行一组怎么重排：K = 512 时，重排前画的一行是 B 的一行，重排后画的一行是一个小块，两张格子图互为转置](./images/kernel_intro_b_rule.svg)
+![图 5：16 行一组怎么重排：K = 512 时，重排前画的一行是 B 的一行，重排后画的一行是一个小块，两张格子图互为转置](../images/kernel_intro_b_rule.svg)
 
 - **① 重排前：** 画的一行就是 B 的一行，16 格连续放；下一行接在 256 B 之后。同一格（同一种颜色）的 16 行在同一列里，上下相隔 256 B，粗框是第 0 格的 16 个。
 - **② 重排后：** 画的一行是一个小块：第 c 格的 16 行连成 256 B，小块一个接一个放。块 0–7 是 stage 0，块 8–15 是 stage 1；stage 0 里前 4 块（1 KB）是 k = 0 这条 load 要的，后 4 块是 k = 1 的。
@@ -294,7 +294,7 @@ B 是权重，推理前就固定了，可以离线任意重排。先说清楚 B 
 
 整个 B 就是一组接一组这样放。预重排的最小单位就是这个小块：16 行 × 32 个 K（16 行 × 16 B = 256 B），块内每行的 16 B 原样不动、第 r 行在 +16·r，变的只是小块之间和块内各行之间的先后。把 B 按 16 行 × 32 个 K 切成小块，小块 (g, c) 是第 16g 到 16g+15 行、第 32c 到 32c+31 个 K；重排后它在地址 `g·8·K + 256·c`，块内第 r 行在 +16·r。也就是先沿 K 排完一组的 K/32 个小块，再排下一组。图 6 用 N = 256、K = 512 画了全部 256 个小块的顺序，下半部分是一般的 N × K：
 
-![图 6：整个 B 怎么排：每 16 行 × 32 个 K 是一个小块，小块先沿 K、再沿 N 排；N = 256、K = 512 的例子和一般的 N × K](./images/kernel_intro_b_blocks.svg)
+![图 6：整个 B 怎么排：每 16 行 × 32 个 K 是一个小块，小块先沿 K、再沿 N 排；N = 256、K = 512 的例子和一般的 N × K](../images/kernel_intro_b_blocks.svg)
 
 所以重排后，`[N, K/2]` 的字节按 4 维数组 `[N/16, K/32, 16, 16]` 的顺序排：前两维是小块网格（第几组、第几格），后两维是块内 16 行 × 16 B。重排前同样的字节是 `[N/16, 16, K/32, 16]`（先行后格），shuffle 就是把中间两维交换。张量的形状始终是 `[N, K/2]`，变的只是字节的先后。图 6 ① 的粗框是 wave 0 在 stage 0 读的 4 组 × 8 块：每组 8 块是连续的 2 KB，组与组相隔 16 × K/2 字节，和图 4 ① 的 8 条 load 一一对应。
 
@@ -391,7 +391,7 @@ aiter 的 `shuffle_weight`（`aiter/ops/shuffle.py`，`layout=(16, 16)` 走的�
 
 这些变量分两类：一类管 K 方向，决定一行里读哪 16 B；一类管行方向，决定读哪一行。图 7 把它们画在一起，以 K = 512 为例，深色是 lane 37 在第 kc = 1 步读的 16 B：
 
-![图 7：单 wave kernel 的 load 里各变量指向哪些数据：一行 B 上 kc、stage 和 h、g、kblk、ktile、kpack 的刻度；一步里 lane 怎么拆成 row16 和 g；同一个 lane 在每个子块里读哪一行](./images/kernel_intro_load_vars.svg)
+![图 7：单 wave kernel 的 load 里各变量指向哪些数据：一行 B 上 kc、stage 和 h、g、kblk、ktile、kpack 的刻度；一步里 lane 怎么拆成 row16 和 g；同一个 lane 在每个子块里读哪一行](../images/kernel_intro_load_vars.svg)
 
 **lane 号怎么拆（图 7 ②）。** 一个工作组只有 1 个 wave，lane = 0..63。`row16 = lane & 15`（0..15）是读子块里的第几行：对 A 是 M 方向的行，对 B 是 N 方向的行，也就是输出的列。`g = lane >> 4`（0..3）是读这一步 64 B 里的第几块，每块 16 B，即 32 个 K。所以一个子块在一步里是 16 行 × 64 B = 1 KB，64 个 lane 每人读其中 16 B，例如图 4 ② 里 k = 0 那份的第 g 列、第 row16 行。
 
@@ -578,7 +578,7 @@ A 是激活，推理时才量化出来。如果再加一遍重排，就要多读
 
 图 8 从一般规则讲到 A 的片段读：
 
-![图 8：ds_read_b128 在 64 个 bank 上怎么取数：4 拍的分法、连续读的 bank 分布、A 的片段读不做 swizzle 和做 swizzle 时每拍的 bank 分布](./images/kernel_intro_lds_read.svg)
+![图 8：ds_read_b128 在 64 个 bank 上怎么取数：4 拍的分法、连续读的 bank 分布、A 的片段读不做 swizzle 和做 swizzle 时每拍的 bank 分布](../images/kernel_intro_lds_read.svg)
 
 **地址。** 这一节说的地址都是 LDS 里的字节地址。LDS 是每个 CU 上一块 160 KB 的片上存储，它的每个字节从 0 开始编号，这个编号就是地址，和显存的地址（`A`、`B` 那些指针）是两套。`ds_read_b128` 读 LDS 时，每个 lane 的 VGPR 里放一个这样的编号，从这个编号开始读 16 B。`frag_at` 算的 `lds + row * 128 + chk * 16` 就是这个地址：`lds` 是这个 stage 槽的起点，后面是槽内偏移，本 stage 的槽起点、第几行、这一行里的第几个 16 B 格。下文的"偏移"都指槽内偏移。同一条指令的 64 个 lane 加的是同一个槽起点，所有 lane 的 bank 一起平移同样的量，谁和谁冲突不变，所以直接用偏移算 bank 就行。
 
@@ -712,7 +712,7 @@ const int chk    = (h * 4 + g) ^ (row & 7);
 
 图 9 画的是 wave 0 的前两条 DMA（j = 0、1），一共 16 行，正好是图 8 ③ 里一次片段读用到的那 16 行。左边是显存里的 A，格里是读这一块的 lane；右边是 LDS，格里是放进来的逻辑块：
 
-![图 9：A 的 DMA 写入：显存里 A 的逻辑位置和读它的 lane，LDS 按 64 个 bank 画出的物理位置和放进来的逻辑块](./images/kernel_intro_lds_write.svg)
+![图 9：A 的 DMA 写入：显存里 A 的逻辑位置和读它的 lane，LDS 按 64 个 bank 画出的物理位置和放进来的逻辑块](../images/kernel_intro_lds_write.svg)
 
 显存地址就是 `a_lane`（[注释版 552–559 行](./gemm_a4w4_annotated.hip#L552-L559)，[原文件 434–437 行](../kernel/gemm_a4w4.hip#L434-L437)）：
 
@@ -814,7 +814,7 @@ A 也要预取。它进的是 LDS，不占寄存器，可以提前得更多：LD
 
 图 10 是 step s 和 step s+1 的时间线，下半部分是 step s 期间各缓冲里放的东西：
 
-![图 10：预取的时间线：step s 算 stage s，段 0 搬 stage s+1 的 B，段 1 搬 stage s+2 的 A；两处等待；step s 期间 LDS 环和 B 寄存器里放的是什么](./images/kernel_intro_pipeline.svg)
+![图 10：预取的时间线：step s 算 stage s，段 0 搬 stage s+1 的 B，段 1 搬 stage s+2 的 A；两处等待；step s 期间 LDS 环和 B 寄存器里放的是什么](../images/kernel_intro_pipeline.svg)
 
 step s 期间，4 个槽的状态：
 
@@ -891,7 +891,7 @@ MFMA 要每个 lane 为 A、B 两个操作数各提供自己那一格（第 L%16
 
 按 32 行切块，是因为一个 dword 的 4 个字节正好装下"相邻两个 16 行子块 × K 的前后两半"（6.3 节）。图 11 是一个 stage 的全貌：
 
-![图 11：一个 stage 的 scale：A 的 8 块由哪个 wave 搬、B 每个 wave 的 2 块进哪个寄存器、这些块在显存里的位置](./images/kernel_intro_scale_tile.svg)
+![图 11：一个 stage 的 scale：A 的 8 块由哪个 wave 搬、B 每个 wave 的 2 块进哪个寄存器、这些块在显存里的位置](../images/kernel_intro_scale_tile.svg)
 
 在显存里，scale 张量按 32 行一组，每组 32 × scaleN_pad 字节，组内每个 stage 占连续的 256 B。所以 A scale 第 p 块（stage s）从 `AScale + (m0/32 + p)·32·scaleN_pad + 256·s` 开始，8 块各自连续，块与块之间隔 32·scaleN_pad 字节（图 11 ③）；B scale 把 m0 换成本 wave 的 n0。K = 5120 时 scaleN_pad = 160，一组 5120 B，正好是 20 个 stage 的段。
 
@@ -909,7 +909,7 @@ A scale 谁搬哪块不影响计算：不管哪个 wave 搬的，第 p 块都写
 
 ### 6.3 一块 256 B 里怎么排
 
-![图 12：一块 scale 的 shuffle 布局：32 行 × 8 个 K 块的逻辑位置，和它在显存里的 256 B](./images/kernel_intro_scale.svg)
+![图 12：一块 scale 的 shuffle 布局：32 行 × 8 个 K 块的逻辑位置，和它在显存里的 256 B](../images/kernel_intro_scale.svg)
 
 shuffle 把每 32 行 × 8 个 K 块（两个 16 行子块 × 一个 stage 的 K = 256）的 256 个 scale 字节排成连续的 256 B，也就是 64 个 dword，让第 L 个 dword 正好是 lane L 要的 4 个字节：
 
@@ -926,7 +926,7 @@ shuffle 把每 32 行 × 8 个 K 块（两个 16 行子块 × 一个 stage 的 K
 
 **一步一步看 shuffle。** 图 13 按 K = 5120 把同一块拆开来看。左边是原来按行存的排布（一行 160 个字节，只画第 0 个 stage 的 8 列），格子里写着 shuffle 之后拿走它的 lane，颜色表示它是那个 lane 的 dword 里的第几个字节；右边是 shuffle 之后的 256 B，按内存顺序每行 8 个字节、2 个 lane，每 4 格是一个 lane 的 dword。黑框是 lane 21 的 4 个字节。
 
-![图 13：scale 的 shuffle 一步一步看：左边是原来按行存的 32 行 × 8 个 K 块，格子里是拿走它的 lane；右边是 shuffle 之后的 256 B，每 4 格是一个 lane 的 dword](./images/kernel_intro_scale_shuffle.svg)
+![图 13：scale 的 shuffle 一步一步看：左边是原来按行存的 32 行 × 8 个 K 块，格子里是拿走它的 lane；右边是 shuffle 之后的 256 B，每 4 格是一个 lane 的 dword](../images/kernel_intro_scale_shuffle.svg)
 
 1. **原来怎么存。** 不 shuffle 时，scale 是 `[行, K/32]` 的行主序矩阵，每行每 32 个 K 一个字节，一行共 scaleN_pad 个字节（K = 5120 时是 160）。取 32 行 × 一个 stage（8 个 K 块）为一块：每行的这 8 个字节连在一起，但相邻两行隔一整行，所以一块的 256 个字节原来散在 32 行里。图 13 画的是第 0 个 stage，(r, b) 原来在 160r + b。
 2. **lane L 要哪 4 个字节。** MFMA 里 lane L 负责片段的第 L%16 行、第 L/16 个 K 块。一个 stage 里它要参与 2 个子块 × 2 个 K 半段 = 4 条 MFMA，所以要 4 个 scale：第 L%16 行和第 16+L%16 行，各取第 L/16 块和第 4+L/16 块。在原来的排布里这 4 个字节是散开的：lane 21 要的 (r5, b1)、(r21, b1)、(r5, b5)、(r21, b5)，原偏移是 801、3361、805、3365。
@@ -1138,7 +1138,7 @@ assert torch.equal(shuffle_scale(S).reshape(-1)[flatS(r, b, KB)], S)
 print("flatB / flatS 与 aiter 一致")
 ```
 
-改图时，修改 [`scripts/draw_layout_figs.py`](../scripts/draw_layout_figs.py) 后在 `mbs` 目录下运行 `python3 scripts/draw_layout_figs.py`，会重新生成 `docs/images/kernel_intro_*.svg`。脚本在画图时会用 kernel 的公式校验每个 lane 号和偏移，算错了会直接报错。
+改图时，修改 [`scripts/draw_layout_figs.py`](../../scripts/draw_layout_figs.py) 后在 `mbs` 目录下运行 `python3 scripts/draw_layout_figs.py`，会重新生成 `docs/images/kernel_intro_*.svg`。脚本在画图时会用 kernel 的公式校验每个 lane 号和偏移，算错了会直接报错。
 
 ## 附：tile 按什么顺序分给 XCD
 
@@ -1156,7 +1156,7 @@ print("flatB / flatS 与 aiter 一致")
 
 图 14 以 8192×17408、256×256 tile 为例（一共 32 × 68 = 2176 个 tile），画出第 0 轮每个 XCD 在算哪些 tile：
 
-![图 14：XCD 重排前后，第 0 轮每个 XCD 在算哪些 tile](./images/kernel_intro_xcd_remap.svg)
+![图 14：XCD 重排前后，第 0 轮每个 XCD 在算哪些 tile](../images/kernel_intro_xcd_remap.svg)
 
 **重排前**（图 14 上半）：工作组 b 直接算第 b 个 tile，按行主序排，即第 b / 68 行、第 b % 68 列。XCD 0 拿到的是编号 0、8、16、……、248，都落在 m0–m3 这 4 行里，列号都是 4 的倍数。因为 8 和 68 有公约数 4，列号每 17 个就重复一轮，所以一共用到 17 条不同的 B。XCD 0 这一轮要读 4 条 A 加 17 条 B，共 21 条，其他 7 个 XCD 也都是这样。
 

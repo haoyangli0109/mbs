@@ -90,7 +90,7 @@ A 没有重排，是行主序：一行在 stage s 里的 128 B 是连续的，�
 
 以 256×256 tile 为例（PF = 2、PF_B = 1）。每个 step 算一个 stage，分成两段：段 0 算 mi 0–7，段 1 算 mi 8–15，每段 64 条 MFMA。下图每行是一种数据，从左到右是时间，格子里写的是 stage 号和写到哪。蓝色是 stage s 自己的数据，灰色是同一时刻别的 stage 在做的事。每段开头的竖线是这段开始前的等待：虚线是 ①，实线是 ②，② 还要过一次 barrier。
 
-![一个 stage 的数据怎么流过两个段](./images/stage_pipeline.svg)
+![一个 stage 的数据怎么流过两个段](../images/stage_pipeline.svg)
 
 **一段里，load 和 LDS 读什么时候发。** 既不是在段的开头一次发完，也不是等到段的结尾，而是一条一条插在这一段的 64 条 MFMA 之间，每条都用 `sched_barrier` 钉住位置（`section` 的第 986–1006 行）：
 
@@ -272,7 +272,7 @@ mi=15  行 240–255  [   pair(15, 0)  ]  [   pair(15, 1)  ]   → 2 条 store
 
 **每个 lane 的 AGPR 里放的是哪些元素。** 一个 wave 的 256×64 是 16（mi）× 4（ni）个 16×16 小块，每个小块是一个累加器 `acc[mi][ni]`。lane L（row16 = L%16，G = L/16）在每个小块里都拿同一位置的 1 行 × 4 列：第 16·mi + row16 行、第 16·ni + 4G 到 +3 列。64 个小块 × 4 = 256 个 fp32，正好 256 个 AGPR；64 个 lane × 256 = 16384 = 256 × 64，每个元素只在一个 lane 里。
 
-![每个 lane 的 AGPR 里放的是哪些元素](./images/epilogue_agpr.svg)
+![每个 lane 的 AGPR 里放的是哪些元素](../images/epilogue_agpr.svg)
 
 - **具体是哪几个 AGPR：** 从 256×256 实例的汇编看，K 循环里每个累加器固定用 4 个连续的 AGPR，`acc[mi][ni]` 从 a[(128 + 16·mi + 4·ni) mod 256] 开始，第 i 个放那 4 列里的第 i 列；mi = 0..7 在 a128–a255，mi = 8..15 在 a0–a127。
 - **例：lane 37**（row16 = 5，G = 2）拿第 5、21、…、245 行，每行第 8–11、24–27、40–43、56–59 列。a128–a131 是 C[5][8..11]，a212–a215 是 C[85][24..27]（相对本 wave 的 m0、n0）。上面示意图里每个 `pair(mi, np)` 格子（16 行 × 32 列）中属于它的是 1 行 × 8 列，即 8 个 AGPR，`pair` 一次正好读出这 8 个。
@@ -280,7 +280,7 @@ mi=15  行 240–255  [   pair(15, 0)  ]  [   pair(15, 1)  ]   → 2 条 store
 
 **先看一个子块、一行：`pair` 在做什么。**
 
-![epilogue 的第一步：一个 16×16 子块怎么分给 lane，pair 怎么把一行凑成 16 B](./images/epilogue_pair_row.svg)
+![epilogue 的第一步：一个 16×16 子块怎么分给 lane，pair 怎么把一行凑成 16 B](../images/epilogue_pair_row.svg)
 
 - **左图：一个子块怎么分给 lane。** 每一行被 4 个 lane 分掉，lane r、r+16、r+32、r+48 各拿本行连续 4 列，例如第 5 行是 lane 5、21、37、53。
 - **为什么要换。** C 在显存里按行存，元素是 bf16。一个 lane 手里的 4 个结果转成 bf16 只有 8 B，而一条 store 每个 lane 最多写 16 B（`buffer_store_dwordx4`）；想一次写满 16 B，lane 手里得有同一行的连续 8 列。一个子块的一行只有 16 列，又分给了 4 个 lane，凑不出来。
@@ -326,7 +326,7 @@ lane 5 一路拿的数据（第 mi 个行块的第 5 行，列号相对本 wave 
 
 **lane 怎么分：一个行块的三步交换。**
 
-![epilogue 里一个行块的 lane 交换](./images/epilogue_lanes.svg)
+![epilogue 里一个行块的 lane 交换](../images/epilogue_lanes.svg)
 
 lane L 记作 (row16, G)，row16 = L%16，G = L/16。
 
@@ -338,7 +338,7 @@ lane L 记作 (row16, G)，row16 = L%16，G = L/16。
 
 **为什么还要做第 ③ 步：直接存和交换后再存。**
 
-![epilogue 第 ③ 步为什么要交换：直接存 vs 交换后再存](./images/epilogue_dpp_stores.svg)
+![epilogue 第 ③ 步为什么要交换：直接存 vs 交换后再存](../images/epilogue_dpp_stores.svg)
 
 `pair` 之后每个 lane 已经有两份连续的 16 B：`v0` 在本行左半边，`v1` 在同一行右半边。直接存也是对的，NSUB = 6 时最后一对子块就这么存（`vofs_h` 那条路），区别只在每条 store 写出去的形状：
 

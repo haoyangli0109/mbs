@@ -14,7 +14,7 @@
 
 ## 1. 工具地图：每一层回答什么
 
-![图 1：优化一个 HIP kernel 的六步](./images/profiling_workflow.svg)
+![图 1：优化一个 HIP kernel 的六步](../images/profiling_workflow.svg)
 
 图 1：优化的六步。每一步回答一个问题，右列是 MBS 的结果。改完代码回到第 ① 步重新测。
 
@@ -402,7 +402,7 @@ python3 scripts/draw_profiling_figs.py --att $UI        # 重画图 2、图 3
 2. 如果下一条 MFMA 发出时管线已经空了，中间这段就是一个空泡。
 3. 空泡里的每个周期，都记到 wave 那一刻正在发、或者被堵住的那条指令上。中间的指令都发完了、MFMA 自己还发不出去，记作“下一条 MFMA 自己被卡”；那一刻 wave 没有指令在发，记作“空档”。
 
-![图 2：一个 wave 的周期花在哪](./images/profiling_wave_budget.svg)
+![图 2：一个 wave 的周期花在哪](../images/profiling_wave_budget.svg)
 
 图 2：一个 wave 的 260,354 个周期花在哪。上面是总账；左下把 K 循环里 MFMA 空着的时间，按 wave 当时在做什么拆开；右下把一次 tile 切换拆开。
 
@@ -440,7 +440,7 @@ K 循环里 MFMA 空着的 51,027 个周期，wave 当时在做：
 
 ### 7.5 看一个 stage 的时间线：可视化地找 gap
 
-![图 3：ATT 里的一个 stage](./images/profiling_att_stage.svg)
+![图 3：ATT 里的一个 stage](../images/profiling_att_stage.svg)
 
 图 3：SIMD 0 上那个 wave 的一个稳态 stage，长度是中位数。
 
