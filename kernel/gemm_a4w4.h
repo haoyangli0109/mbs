@@ -20,12 +20,18 @@
 // MBS factors (each optional): one uint8 per row of A / of B, plain
 // contiguous [M] / [N]. Byte b means f(b) = 1 / (1 + b/256), applied after
 // the K accumulation as out[m][n] *= f(AFactor[m]) * f(BFactor[n]); a null
-// pointer means f = 1 for that side. Both kernels (workgroup and single-wave)
-// apply them.
+// pointer means f = 1 for that side. All three kernels (workgroup, single-wave,
+// decode) apply them.
+//
+// M <= 128 runs the decode kernel (K % 128 == 0, at most 8 waves x 16 K-steps
+// of 128, i.e. K <= 16384; past M = 32 not the layers with N >= 16384 and
+// K % 1024 == 0, which the workgroup kernel runs faster; MBS_DECODE=off
+// disables it).
 //
 // `stream` is a hipStream_t passed as void* to keep this header HIP-free.
 // Returns false (nothing launched) if K is not supported: the single-wave
-// kernel needs K % 128 == 0 (the workgroup kernel K % 1024 == 0).
+// kernel needs K % 256 == 0 (the workgroup kernel K % 1024 == 0); its results
+// are wrong for an odd K / 128, so those M > 64 shapes are refused.
 bool gemm_a4w4_mxfp4_launch(const uint8_t* A,
                             const uint8_t* B,
                             const uint8_t* AScale,

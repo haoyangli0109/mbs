@@ -84,12 +84,13 @@ GEMM_MODULE_SO   := $(BUILD_DIR)/$(GEMM_MODULE_NAME)$(shell $(PYTHON)-config --e
 GEMM_KERNEL_LIB  := $(BUILD_DIR)/libmbs_gemm_kernel.so
 
 # Torch-free HIP kernel library (device code, raw pointers).
-$(GEMM_KERNEL_LIB): $(KERNEL_DIR)/gemm_a4w4.hip $(KERNEL_DIR)/gemm_a4w4.h | $(BUILD_DIR)
-	$(HIPCC) $(HIP_COMMON_FLAGS) -I$(KERNEL_DIR) -shared $(KERNEL_DIR)/gemm_a4w4.hip -o $@
+GEMM_KERNEL_SRCS := $(KERNEL_DIR)/gemm_a4w4.hip $(KERNEL_DIR)/mbs_quant.hip
+$(GEMM_KERNEL_LIB): $(GEMM_KERNEL_SRCS) $(KERNEL_DIR)/gemm_a4w4.h $(KERNEL_DIR)/mbs_quant.h | $(BUILD_DIR)
+	$(HIPCC) $(HIP_COMMON_FLAGS) -I$(KERNEL_DIR) -shared $(GEMM_KERNEL_SRCS) -o $@
 	@echo "Built $(GEMM_KERNEL_LIB)"
 
 # Torch-facing pybind module, linked against the kernel library (rpath here).
-$(GEMM_MODULE_SO): $(INTERFACE_DIR)/gemm_a4w4_pybind.cpp $(KERNEL_DIR)/gemm_a4w4.h | $(GEMM_KERNEL_LIB)
+$(GEMM_MODULE_SO): $(INTERFACE_DIR)/gemm_a4w4_pybind.cpp $(KERNEL_DIR)/gemm_a4w4.h $(KERNEL_DIR)/mbs_quant.h | $(GEMM_KERNEL_LIB)
 	$(HIPCC) $(HIP_COMMON_FLAGS) \
         -DTORCH_EXTENSION_NAME=$(GEMM_MODULE_NAME) \
         -I$(KERNEL_DIR) $(TORCH_INCLUDES) $(PY_INCLUDES) -shared \

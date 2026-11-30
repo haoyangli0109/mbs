@@ -51,7 +51,9 @@
 #include <type_traits>
 #include <utility>
 #include <algorithm>
-#include <cstdlib>  // getenv (MBS_FORCE_TILE_ENV debug builds)
+#include <cstdio>   // sscanf (MBS_DECODE)
+#include <cstdlib>  // getenv (MBS_DECODE, MBS_FORCE_TILE_ENV debug builds)
+#include <cstring>  // strcmp (MBS_DECODE)
 
 #ifndef MBS_TIMING
 #define MBS_TIMING 0  // per-phase s_memtime instrumentation, see mbs_timing_read
@@ -1034,6 +1036,351 @@ gemm_a4w4_wg_kernel(const uint8_t* __restrict__ A,
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// Decode kernel: small M (at most 16 * MT rows), where the GEMM streams the
+// weights once and does almost no math, so its time is how fast B arrives
+// from HBM. The single-wave kernel above keeps two K-steps of a column tile in
+// flight per wave, walks the whole K in one wave, and computes M padded to 32
+// (at M = 1 a second, empty 16-row tile reads the same weights again). Here:
+//   * a workgroup of W waves owns 16*NT columns and a range of W*SW 128-K steps;
+//     each wave issues the loads of all its SW steps (B and A fragments, their
+//     scale dwords) before its first MFMA, so the whole weight tile of the
+//     workgroup is in flight at once;
+//   * the W partial tiles are added through LDS in wave order, so the result
+//     does not depend on timing. A workgroup covers the whole K: splitting K over
+//     workgroups needs a device-scope fence before the partial tiles can be
+//     combined, which on gfx950 writes back the L2 and measured 10-30x slower
+//     than the whole GEMM (100-300 us for down_proj at M = 1);
+//   * only ceil(M/16) row subtiles are computed; A rows past M read row M-1
+//     (their outputs are never stored). Past 64 rows, blockIdx.y walks blocks
+//     of 16 * MT rows, each reading the whole B again (a GEMM's B, <= 53 MB for
+//     Qwen3-8B, stays in the 256 MB Infinity Cache between them);
+//   * with ASTREAM (the 4-subtile tiles, M > 32), A is not preloaded: its
+//     fragments (from L2: every column tile reads the same A) are loaded
+//     PDA = 2 K-steps ahead of the MFMAs, so the preloaded B can cover a longer
+//     K range without spilling registers.
+// The epilogue is the other kernels': out = acc * (f(AFactor[m]) * f(BFactor[n])).
+// Requirements (checked by the launcher): K % 128 == 0, N % 16 == 0.
+// ---------------------------------------------------------------------------
+
+// fp4 (fmt 4) uses the low 128 bits of the 256-bit f8f6f4 operand; given the
+// upper half undefined, the compiler allocates 4 registers per operand.
+__device__ __forceinline__ i32x8 fp4_operand(i32x4 x)
+{
+    return __builtin_shufflevector(x, x, 0, 1, 2, 3, -1, -1, -1, -1);
+}
+
+// The builtin (not inline asm): the compiler then inserts the MFMA hazard waits.
+template <int OA, int OB>
+__device__ __forceinline__ f32x4 mfma_fp4_builtin(f32x4 acc, i32x4 a, i32x4 b, int sa, int sb)
+{
+    return __builtin_amdgcn_mfma_scale_f32_16x16x128_f8f6f4(fp4_operand(a), fp4_operand(b), acc,
+                                                            4, 4, OA, sa, OB, sb);
+}
+
+__device__ __forceinline__ float mbs_byte_to_factor(uint32_t b)
+{
+    const float x = __uint_as_float(0x3F800000u | (b << 15));
+    const float r = __builtin_amdgcn_rcpf(x);
+    return __builtin_fmaf(r, __builtin_fmaf(-x, r, 1.0f), r);
+}
+
+template <int MT, int NT, int SW, int WMAX, bool ASTREAM>
+__global__ void __launch_bounds__(64 * WMAX)
+gemm_a4w4_decode_kernel(const uint8_t* __restrict__ A,
+                        const uint8_t* __restrict__ B,
+                        const uint8_t* __restrict__ AScale,
+                        const uint8_t* __restrict__ BScale,
+                        const uint8_t* __restrict__ AFactor,
+                        const uint8_t* __restrict__ BFactor,
+                        __hip_bfloat16* __restrict__ out,
+                        int M, int N, int K, int scaleN_pad)
+{
+    static_assert(SW % 2 == 0, "a scale dword covers a pair of K-steps");
+    static_assert(NT == 1 || NT == 2, "a B scale dword covers two 16-column subtiles");
+    constexpr int MS = (MT + 1) / 2;  // 32-row groups of A scales
+    extern __shared__ f32x4 red[];    // (W - 1) * MT * NT * 64 partial accumulators
+
+    const int lane = threadIdx.x & 63;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
+    const int W    = blockDim.x >> 6;
+    const int g    = lane >> 4;
+    const int r16  = lane & 15;
+
+    const int Kp = K >> 1, KT = K >> 6, KS = K >> 7;
+    const int nsub = N >> 4;
+    const int ns0  = blockIdx.x * NT;           // first 16-column subtile
+    const int m0   = blockIdx.y * 16 * MT;      // first row (a multiple of 32 past 0)
+    const int kbeg = wave * SW;                 // even: SW is
+    const int nsteps = max(0, min(SW, KS - kbeg));
+
+    const uint8_t* bp[NT];
+    static_for<NT>([&](auto nc) {
+        constexpr int ni = decltype(nc)::value;
+        bp[ni] = B + (int64_t)min(ns0 + ni, nsub - 1) * KT * 512 + lane * 16;
+    });
+    const uint8_t* ap[MT];
+    static_for<MT>([&](auto mc) {
+        constexpr int mi = decltype(mc)::value;
+        ap[mi] = A + (int64_t)min(m0 + mi * 16 + r16, M - 1) * Kp + g * 16;
+    });
+    const uint8_t* bsp = BScale + (int64_t)(ns0 >> 1) * 32 * scaleN_pad + lane * 4;
+    const uint8_t* asp = AScale + (int64_t)(m0 >> 5) * 32 * scaleN_pad + lane * 4;
+    // NT == 1: the subtile is the low or high 16 columns of its scale dword.
+    const int bshift = NT == 1 ? 8 * (ns0 & 1) : 0;
+
+    // A fragments: all SW steps, or with ASTREAM a ring of PDA + 1 steps.
+    constexpr int PDA = 2;
+    constexpr int AR  = ASTREAM ? PDA + 1 : SW;
+    i32x4 bf[SW][NT], af[AR][MT];
+    int   bsd[SW / 2], asd[SW / 2][MS];
+    auto load_a = [&](auto sc) __attribute__((always_inline)) {
+        constexpr int s = decltype(sc)::value;
+        static_for<MT>([&](auto mc) {
+            constexpr int mi = decltype(mc)::value;
+            af[s % AR][mi] = *reinterpret_cast<const i32x4*>(ap[mi] + (int64_t)(kbeg + s) * 64);
+        });
+    };
+    static_for<SW>([&](auto sc) {
+        constexpr int s = decltype(sc)::value;
+        if (s < nsteps)
+        {
+            const int ks = kbeg + s;
+            static_for<NT>([&](auto nc) {
+                constexpr int ni = decltype(nc)::value;
+                bf[s][ni] = *reinterpret_cast<const i32x4*>(bp[ni] + (int64_t)ks * 1024);
+            });
+            if constexpr (!ASTREAM || s < PDA)
+                load_a(sc);
+            if constexpr (s % 2 == 0)
+            {
+                bsd[s / 2] = *reinterpret_cast<const int*>(bsp + (int64_t)(ks >> 1) * 256);
+                static_for<MS>([&](auto rc) {
+                    constexpr int rg = decltype(rc)::value;
+                    asd[s / 2][rg] = *reinterpret_cast<const int*>(
+                        asp + (int64_t)rg * 32 * scaleN_pad + (int64_t)(ks >> 1) * 256);
+                });
+            }
+        }
+    });
+    // The factor bytes of the epilogue (wave 0), issued with the operands: loaded
+    // after the MFMAs, the cold weight-factor bytes cost one more memory latency at
+    // the end of every launch.
+    uint32_t fab[MT][4], fbb[NT];
+    if (wave == 0)
+    {
+        static_for<MT>([&](auto mc) {
+            constexpr int mi = decltype(mc)::value;
+            for (int i = 0; i < 4; ++i)
+                fab[mi][i] = AFactor ? AFactor[min(m0 + mi * 16 + g * 4 + i, M - 1)] : 0u;
+        });
+        static_for<NT>([&](auto nc) {
+            constexpr int ni = decltype(nc)::value;
+            fbb[ni] = BFactor ? BFactor[min(ns0 + ni, nsub - 1) * 16 + r16] : 0u;
+        });
+    }
+    // All loads of the wave are issued before any MFMA waits on them.
+    __builtin_amdgcn_sched_barrier(0);
+
+    f32x4 acc[MT][NT];
+    static_for<MT>([&](auto mc) {
+        static_for<NT>([&](auto nc) {
+            acc[decltype(mc)::value][decltype(nc)::value] = f32x4{0.f, 0.f, 0.f, 0.f};
+        });
+    });
+    static_for<SW>([&](auto sc) {
+        constexpr int s = decltype(sc)::value;
+        if constexpr (ASTREAM && s + PDA < SW)
+            if (s + PDA < nsteps)
+                load_a(std::integral_constant<int, s + PDA>{});
+        if (s < nsteps)
+        {
+            const int sb = bsd[s / 2] >> bshift;
+            static_for<MT>([&](auto mc) {
+                constexpr int mi = decltype(mc)::value;
+                static_for<NT>([&](auto nc) {
+                    constexpr int ni = decltype(nc)::value;
+                    // scale byte = 2 * (K-step parity) + 16-row (16-column) half
+                    constexpr int OA = 2 * (s & 1) + (mi & 1);
+                    constexpr int OB = 2 * (s & 1) + (NT == 2 ? ni : 0);
+                    acc[mi][ni] = mfma_fp4_builtin<OA, OB>(acc[mi][ni], af[s % AR][mi],
+                                                           bf[s][ni], asd[s / 2][mi / 2], sb);
+                });
+            });
+        }
+    });
+
+    // Add the waves' partial tiles (wave 0 keeps the sum).
+    if (W > 1)
+    {
+        if (wave > 0)
+            static_for<MT>([&](auto mc) {
+                static_for<NT>([&](auto nc) {
+                    constexpr int mi = decltype(mc)::value, ni = decltype(nc)::value;
+                    red[((wave - 1) * MT * NT + mi * NT + ni) * 64 + lane] = acc[mi][ni];
+                });
+            });
+        __syncthreads();
+        if (wave == 0)
+            for (int w = 1; w < W; ++w)
+                static_for<MT>([&](auto mc) {
+                    static_for<NT>([&](auto nc) {
+                        constexpr int mi = decltype(mc)::value, ni = decltype(nc)::value;
+                        acc[mi][ni] += red[((w - 1) * MT * NT + mi * NT + ni) * 64 + lane];
+                    });
+                });
+    }
+
+    // acc[mi][ni][i] on lane L == C[mi*16 + (L/16)*4 + i][(ns0 + ni)*16 + L%16].
+    if (wave != 0)
+        return;
+
+    float fa[MT][4];
+    static_for<MT>([&](auto mc) {
+        constexpr int mi = decltype(mc)::value;
+        for (int i = 0; i < 4; ++i)
+        {
+            const int om = m0 + mi * 16 + g * 4 + i;
+            fa[mi][i] = (AFactor && om < M) ? mbs_byte_to_factor(fab[mi][i]) : 1.0f;
+        }
+    });
+    static_for<NT>([&](auto nc) {
+        constexpr int ni = decltype(nc)::value;
+        if (ns0 + ni < nsub)
+        {
+            const int on = (ns0 + ni) * 16 + r16;
+            const float fb = BFactor ? mbs_byte_to_factor(fbb[ni]) : 1.0f;
+            static_for<MT>([&](auto mc) {
+                constexpr int mi = decltype(mc)::value;
+                for (int i = 0; i < 4; ++i)
+                {
+                    const int om = m0 + mi * 16 + g * 4 + i;
+                    if (om < M)
+                        out[(int64_t)om * N + on] =
+                            __float2bfloat16(acc[mi][ni][i] * (fa[mi][i] * fb));
+                }
+            });
+        }
+    });
+}
+
+}  // namespace
+
+// ---- decode path: configuration and launch ----------------------------------
+namespace {
+
+struct DecodeCfg
+{
+    int mt, nt, sw, w;  // row subtiles, column subtiles, K-steps per wave, waves
+};
+
+// The defaults come from a sweep on cold weights (kernel_check/tune_decode.py,
+// Qwen3-8B shapes, M = 1..256), see tune_decode*.log:
+//   * up to M = 128 (blocks of 64 rows past 64); beyond, the workgroup kernel
+//     and the asm-style tiles win;
+//   * columns: two 16-column subtiles per wave from M = 5 on when N >= 6144,
+//     and past M = 64 always (A loads are then shared by more columns), one
+//     otherwise (more workgroups);
+//   * K-steps per wave: as many as the preloaded operands fit in about 192 VGPRs
+//     (2 waves per SIMD), (MT + NT) * 4 registers per step, or NT * 4 with the
+//     streamed A of the 4-subtile tiles; a workgroup covers the whole K, so
+//     fewer steps per wave mean more waves, up to 8;
+//   * at M > 32 the wide layers (N >= 16384, K % 1024 == 0) run faster on the
+//     workgroup kernel (LDS-shared A), so they are left to it.
+// MBS_DECODE="nt,sw,w" overrides the choice (tuning), "off" disables the decode
+// path, MBS_DECODE_MAX_M sets its M limit. W waves of SW K-steps must cover K.
+bool decode_cfg(int M, int N, int K, DecodeCfg& c)
+{
+    static const char* env = getenv("MBS_DECODE");
+    static const int max_m = getenv("MBS_DECODE_MAX_M") ? atoi(getenv("MBS_DECODE_MAX_M")) : 128;
+    if (env && strcmp(env, "off") == 0)
+        return false;
+    if (M > max_m || K % 128 != 0 || N % 16 != 0)
+        return false;
+    const int KS = K / 128;
+    c.mt = M <= 16 ? 1 : (M <= 32 ? 2 : 4);
+    if (env && sscanf(env, "%d,%d,%d", &c.nt, &c.sw, &c.w) == 3)
+        return c.w >= 1 && c.w <= (c.mt == 4 ? 16 : 8) && c.w * c.sw >= KS;
+    if (c.mt == 4 && N >= 16384 && K % 1024 == 0)
+        return false;
+    c.nt = ((M > 4 && N >= 6144) || M > 64) ? 2 : 1;
+    c.sw = (c.mt == 1 || c.nt == 1) ? 16 : 12;
+    c.w  = (KS + c.sw - 1) / c.sw;
+    if (c.w > 8)
+    {
+        // Longer K: 8 waves, with the fewest K-steps per wave that cover it.
+        const int need = (KS + 7) / 8;
+        c.sw = need <= 2 ? 2 : need <= 4 ? 4 : need <= 8 ? 8 : need <= 12 ? 12 : 16;
+        c.w  = (KS + c.sw - 1) / c.sw;
+    }
+    return c.w <= 8;
+}
+
+template <int MT, int NT, int SW, int WMAX>
+void launch_decode(const uint8_t* A, const uint8_t* B, const uint8_t* AScale,
+                   const uint8_t* BScale, const uint8_t* AFactor, const uint8_t* BFactor,
+                   void* out, int M, int N, int K, int scaleN_pad, const DecodeCfg& c,
+                   hipStream_t stream)
+{
+    const dim3 grid((N / 16 + NT - 1) / NT, (M + 16 * MT - 1) / (16 * MT)), block(64 * c.w);
+    const size_t lds = (size_t)(c.w - 1) * MT * NT * 64 * sizeof(f32x4);
+    hipLaunchKernelGGL((gemm_a4w4_decode_kernel<MT, NT, SW, WMAX, MT == 4>), grid, block, lds, stream, A, B,
+                       AScale, BScale, AFactor, BFactor, reinterpret_cast<__hip_bfloat16*>(out),
+                       M, N, K, scaleN_pad);
+}
+
+template <int MT, int NT>
+bool launch_decode_sw(const DecodeCfg& c, const uint8_t* A, const uint8_t* B,
+                      const uint8_t* AScale, const uint8_t* BScale, const uint8_t* AFactor,
+                      const uint8_t* BFactor, void* out, int M, int N, int K, int scaleN_pad,
+                      hipStream_t stream)
+{
+#define MBS_DECODE_SW(SW_, WMAX_)                                                               \
+    if (c.sw == SW_ && c.w <= WMAX_)                                                            \
+    {                                                                                           \
+        launch_decode<MT, NT, SW_, WMAX_>(A, B, AScale, BScale, AFactor, BFactor, out, M, N, K,  \
+                                          scaleN_pad, c, stream);                               \
+        return true;                                                                            \
+    }
+    // Up to 8 waves (2 per SIMD, 256 VGPRs each); the 4-subtile (64-row) tiles
+    // also get 16-wave workgroups, for the short K ranges their registers allow.
+    MBS_DECODE_SW(4, 8)
+    MBS_DECODE_SW(8, 8)
+    MBS_DECODE_SW(12, 8)
+    MBS_DECODE_SW(16, 8)
+    if constexpr (MT == 4)
+    {
+        MBS_DECODE_SW(2, 16)
+        MBS_DECODE_SW(4, 16)
+        MBS_DECODE_SW(6, 16)
+    }
+    else
+    {
+        MBS_DECODE_SW(2, 8)
+    }
+    return false;
+#undef MBS_DECODE_SW
+}
+
+bool launch_decode_any(const DecodeCfg& c, const uint8_t* A, const uint8_t* B,
+                       const uint8_t* AScale, const uint8_t* BScale, const uint8_t* AFactor,
+                       const uint8_t* BFactor, void* out, int M, int N, int K, int scaleN_pad,
+                       hipStream_t stream)
+{
+#define MBS_DECODE_CASE(MT_, NT_)                                                               \
+    if (c.mt == MT_ && c.nt == NT_)                                                             \
+        return launch_decode_sw<MT_, NT_>(c, A, B, AScale, BScale, AFactor, BFactor, out, M, N, \
+                                          K, scaleN_pad, stream);
+    MBS_DECODE_CASE(1, 1)
+    MBS_DECODE_CASE(1, 2)
+    MBS_DECODE_CASE(2, 1)
+    MBS_DECODE_CASE(2, 2)
+    MBS_DECODE_CASE(4, 1)
+    MBS_DECODE_CASE(4, 2)
+#undef MBS_DECODE_CASE
+    return false;
+}
+
 }  // namespace
 
 // Persistent launch of the workgroup kernel: one workgroup per CU (1 wave/SIMD).
@@ -1079,6 +1426,14 @@ bool gemm_a4w4_mxfp4_launch(const uint8_t* A,
                             int            scaleN_pad,
                             void*          stream)
 {
+    // Decode sizes (M <= 128): the memory-bound kernel.
+    {
+        DecodeCfg c;
+        if (decode_cfg(M, N, K, c) &&
+            launch_decode_any(c, A, B, AScale, BScale, AFactor, BFactor, out, M, N, K, scaleN_pad,
+                              reinterpret_cast<hipStream_t>(stream)))
+            return true;
+    }
     // Grid: one wave (64 threads) per (16*MSUB) x (16*NSUB) output tile.
     auto launch = [&](auto msub, auto nsub) {
         constexpr int MS = decltype(msub)::value;
@@ -1136,8 +1491,11 @@ bool gemm_a4w4_mxfp4_launch(const uint8_t* A,
     }
 
     // The single-wave kernel drops the K tail past a multiple of 128 (Kchunks =
-    // K / 128), so refuse those instead of returning a wrong result.
-    if (K % 128 != 0)
+    // K / 128), so refuse those instead of returning a wrong result. Its results
+    // are also wrong whenever K / 128 is odd (measured: K = 128, 384, ..., 2176
+    // off by 20-100%; even K / 128 bit-exact; kernel_check/check_decode_gemm.py),
+    // so refuse those as well (M <= 128 runs the decode kernel, which is exact).
+    if (K % 128 != 0 || (K / 128) % 2 != 0)
         return false;
 
     // Tile-shape heuristic: prefer the largest tile (best reuse) whose workgroup
