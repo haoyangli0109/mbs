@@ -17,13 +17,15 @@
 // scaleN_pad = round_up(ceil(K/32), 8) is the padded K-block count used by the
 // scale shuffle (identical for A and B since they share K).
 //
-// MBS factors (optional; both or neither): one uint8 per row of A / of B,
-// plain contiguous [M] / [N]. Byte b means f(b) = 1 / (1 + b/256), applied
-// after the K accumulation as out[m][n] *= f(AFactor[m]) * f(BFactor[n]).
+// MBS factors (each optional): one uint8 per row of A / of B, plain
+// contiguous [M] / [N]. Byte b means f(b) = 1 / (1 + b/256), applied after
+// the K accumulation as out[m][n] *= f(AFactor[m]) * f(BFactor[n]); a null
+// pointer means f = 1 for that side. Both kernels (workgroup and single-wave)
+// apply them.
 //
 // `stream` is a hipStream_t passed as void* to keep this header HIP-free.
-// Returns false (nothing launched) if the problem needs the single-wave
-// fallback kernel, which does not support the MBS factors.
+// Returns false (nothing launched) if K is not supported: the single-wave
+// kernel needs K % 128 == 0 (the workgroup kernel K % 1024 == 0).
 bool gemm_a4w4_mxfp4_launch(const uint8_t* A,
                             const uint8_t* B,
                             const uint8_t* AScale,

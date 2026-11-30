@@ -150,6 +150,8 @@ gemm_a4w4_mfma_kernel(const uint8_t* __restrict__ A,
                                       const uint8_t* __restrict__ B,
                                       const uint8_t* __restrict__ AScale,
                                       const uint8_t* __restrict__ BScale,
+                                      const uint8_t* __restrict__ AFactor,
+                                      const uint8_t* __restrict__ BFactor,
                                       __hip_bfloat16* __restrict__ out,
                                       int M, int N, int K, int Mpad,
                                       int scaleN_pad)
@@ -229,6 +231,24 @@ gemm_a4w4_mfma_kernel(const uint8_t* __restrict__ A,
     if (kc < Kchunks)                        // odd Kchunks tail
         mma(afA, asA, bfA, bsA);
 
+    // MBS factor byte b -> 1 / (1 + b/256), bit-exact (same sequence as the
+    // workgroup kernel's byte_to_factor: v_rcp_f32 + one Newton step).
+    auto byte_to_factor = [](uint32_t b) __attribute__((always_inline)) {
+        const float x = __uint_as_float(0x3F800000u | (b << 15));
+        const float r = __builtin_amdgcn_rcpf(x);
+        return __builtin_fmaf(r, __builtin_fmaf(-x, r, 1.0f), r);
+    };
+    // One M factor per (mi, i) of this lane; a null pointer means "no factors".
+    float fa[MSUB][4];
+#pragma unroll
+    for (int mi = 0; mi < MSUB; ++mi)
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            const int om = m0 + mi * 16 + g * 4 + i;
+            fa[mi][i] = (AFactor && om < M) ? byte_to_factor(AFactor[om]) : 1.0f;
+        }
+
     // acc[mi][ni][i] on lane L == C[(L/16)*4 + i][L%16] of subtile (mi, ni).
 #pragma unroll
     for (int ni = 0; ni < NSUB; ++ni)
@@ -236,15 +256,17 @@ gemm_a4w4_mfma_kernel(const uint8_t* __restrict__ A,
         const int on = n0 + ni * 16 + row16;
         if (on >= N)
             continue;
+        const float fb = BFactor ? byte_to_factor(BFactor[on]) : 1.0f;
 #pragma unroll
         for (int mi = 0; mi < MSUB; ++mi)
 #pragma unroll
             for (int i = 0; i < 4; ++i)
             {
                 int om = m0 + mi * 16 + g * 4 + i;
+                // Same association as the workgroup epilogue: acc * (fa * fb).
                 if (om < M)
                     out[(int64_t)om * N + on] =
-                        __float2bfloat16(acc[mi][ni][i]);
+                        __float2bfloat16(acc[mi][ni][i] * (fa[mi][i] * fb));
             }
     }
 }
@@ -483,8 +505,10 @@ gemm_a4w4_wg_kernel(const uint8_t* __restrict__ A,
     const i32x4 b_rsrc  = sq(rsrc_of(B, N * Kp));
     const i32x4 as_rsrc = sq(rsrc_of(AScale, Mpad32 * scaleN_pad));
     const i32x4 bs_rsrc = sq(rsrc_of(BScale, Npad32 * scaleN_pad));
-    const i32x4 af_rsrc = sq(rsrc_of(AFactor, M));
-    const i32x4 bf_rsrc = sq(rsrc_of(BFactor, N));
+    // A null factor pointer gets an empty range: every factor load then reads
+    // 0 (range check), i.e. f = 1.
+    const i32x4 af_rsrc = sq(rsrc_of(AFactor, AFactor ? M : 0));
+    const i32x4 bf_rsrc = sq(rsrc_of(BFactor, BFactor ? N : 0));
     const auto o_rsrc  = __builtin_amdgcn_make_buffer_rsrc(
         (void*)out, 0, M * N * (int)sizeof(__hip_bfloat16), RSRC_W3);
 
@@ -1065,7 +1089,8 @@ bool gemm_a4w4_mxfp4_launch(const uint8_t* A,
         dim3 grid((N + NTILE - 1) / NTILE, (Mpad + MTILE - 1) / MTILE);
         hipLaunchKernelGGL((gemm_a4w4_mfma_kernel<MS, NS>), grid, block, 0,
                            reinterpret_cast<hipStream_t>(stream), A, B, AScale,
-                           BScale, reinterpret_cast<__hip_bfloat16*>(out), M, N,
+                           BScale, AFactor, BFactor,
+                           reinterpret_cast<__hip_bfloat16*>(out), M, N,
                            K, Mpad, scaleN_pad);
     };
 
@@ -1110,8 +1135,9 @@ bool gemm_a4w4_mxfp4_launch(const uint8_t* A,
         }
     }
 
-    // The single-wave kernel does not apply the MBS factors yet.
-    if (AFactor || BFactor)
+    // The single-wave kernel drops the K tail past a multiple of 128 (Kchunks =
+    // K / 128), so refuse those instead of returning a wrong result.
+    if (K % 128 != 0)
         return false;
 
     // Tile-shape heuristic: prefer the largest tile (best reuse) whose workgroup
