@@ -1163,20 +1163,23 @@ gemm_a4w4_decode_kernel(const uint8_t* __restrict__ A,
             }
         }
     });
-    // The factor bytes of the epilogue (wave 0), issued with the operands: loaded
-    // after the MFMAs, the cold weight-factor bytes cost one more memory latency at
-    // the end of every launch.
+    // The factor bytes of the epilogue, issued with the operands: loaded after
+    // the MFMAs, the cold weight-factor bytes cost one more memory latency at the
+    // end of every launch. Branch-free (without factors they read A / B, valid
+    // addresses, and the epilogue ignores them): a load under `AFactor ? .. : 0`
+    // makes the compiler wait for it right away to merge the two values.
     uint32_t fab[MT][4], fbb[NT];
-    if (wave == 0)
     {
+        const uint8_t* afp = AFactor ? AFactor : A;
+        const uint8_t* bfp = BFactor ? BFactor : B;
         static_for<MT>([&](auto mc) {
             constexpr int mi = decltype(mc)::value;
             for (int i = 0; i < 4; ++i)
-                fab[mi][i] = AFactor ? AFactor[min(m0 + mi * 16 + g * 4 + i, M - 1)] : 0u;
+                fab[mi][i] = afp[min(m0 + mi * 16 + g * 4 + i, M - 1)];
         });
         static_for<NT>([&](auto nc) {
             constexpr int ni = decltype(nc)::value;
-            fbb[ni] = BFactor ? BFactor[min(ns0 + ni, nsub - 1) * 16 + r16] : 0u;
+            fbb[ni] = bfp[min(ns0 + ni, nsub - 1) * 16 + r16];
         });
     }
     // All loads of the wave are issued before any MFMA waits on them.
@@ -1234,6 +1237,237 @@ gemm_a4w4_decode_kernel(const uint8_t* __restrict__ A,
     // acc[mi][ni][i] on lane L == C[mi*16 + (L/16)*4 + i][(ns0 + ni)*16 + L%16].
     if (wave != 0)
         return;
+
+    float fa[MT][4];
+    static_for<MT>([&](auto mc) {
+        constexpr int mi = decltype(mc)::value;
+        for (int i = 0; i < 4; ++i)
+        {
+            const int om = m0 + mi * 16 + g * 4 + i;
+            fa[mi][i] = (AFactor && om < M) ? mbs_byte_to_factor(fab[mi][i]) : 1.0f;
+        }
+    });
+    static_for<NT>([&](auto nc) {
+        constexpr int ni = decltype(nc)::value;
+        if (ns0 + ni < nsub)
+        {
+            const int on = (ns0 + ni) * 16 + r16;
+            const float fb = BFactor ? mbs_byte_to_factor(fbb[ni]) : 1.0f;
+            static_for<MT>([&](auto mc) {
+                constexpr int mi = decltype(mc)::value;
+                for (int i = 0; i < 4; ++i)
+                {
+                    const int om = m0 + mi * 16 + g * 4 + i;
+                    if (om < M)
+                        out[(int64_t)om * N + on] =
+                            __float2bfloat16(acc[mi][ni][i] * (fa[mi][i] * fb));
+                }
+            });
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Medium kernel: M past the decode kernel (33 <= M <= 512). A workgroup of 4 waves
+// owns a (16*MT) x (64*NT) output tile over the whole K, so there is no reduction
+// and the grid is about one tile per CU; tiles are numbered so that the row blocks
+// of one column block run on the same XCD (one L2 fetch of that B per XCD).
+//   * A: the 4 waves need the same fragments, so per chunk of PD K-steps the
+//     workgroup copies its rows into LDS once (double-buffered, through
+//     registers); 16-byte chunks are XOR-swizzled by (row & 7) so the
+//     ds_read_b128 of 16 lanes on 16 rows (same K offset) do not bank-conflict.
+//   * B and the scale dwords: per wave, a register ring PD K-steps deep, read with
+//     buffer loads (per-lane offsets fixed, the K-step in the scalar offset); a
+//     pair of K-steps shares its scale dwords.
+//   * Loads are unconditional (indices clamped) and a scheduling barrier keeps
+//     each refill right behind its K-step, which keeps the compiler's vmcnt
+//     waits exact; the MBS factor bytes are read with the first operands.
+// Requires K % 256 == 0 and K / 128 % PD == 0.
+template <int MT, int NT, int PD>
+__global__ void __launch_bounds__(256)
+gemm_a4w4_medium_kernel(const uint8_t* __restrict__ A,
+                            const uint8_t* __restrict__ B,
+                            const uint8_t* __restrict__ AScale,
+                            const uint8_t* __restrict__ BScale,
+                            const uint8_t* __restrict__ AFactor,
+                            const uint8_t* __restrict__ BFactor,
+                            __hip_bfloat16* __restrict__ out,
+                            int M, int N, int K, int scaleN_pad, int nrb, int ncb)
+{
+    static_assert(MT % 2 == 0, "row blocks start on a 32-row scale group");
+    static_assert(NT == 1 || NT == 2, "a B scale dword covers two 16-column subtiles");
+    static_assert(PD % 2 == 0 && PD >= 2, "K-step parity static per slot; >= 8 chunks per row");
+    constexpr int MS     = MT / 2;
+    constexpr int ROWS   = 16 * MT;
+    constexpr int RB     = PD * 64;              // LDS bytes per row and chunk
+    constexpr int CHUNK  = ROWS * RB;            // LDS bytes per chunk
+    constexpr int U      = ROWS * PD * 4 / 256;  // 16-byte units per thread per chunk
+    static_assert(ROWS * PD * 4 % 256 == 0, "units split evenly over 256 threads");
+    __shared__ __attribute__((aligned(16))) uint8_t lds[2 * CHUNK];
+
+    const int tid  = threadIdx.x;
+    const int lane = tid & 63;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+    const int g    = lane >> 4;
+    const int r16  = lane & 15;
+
+    const int Kp = K >> 1, KT = K >> 6, KS = K >> 7;
+    const int nsub = N >> 4;
+    const int nchunks = KS / PD;
+
+    int rb, cb;
+    {
+        constexpr int NXCD = 8;
+        const int id   = blockIdx.x;
+        const int full = (nrb * ncb) / (NXCD * nrb) * (NXCD * nrb);
+        if (id < full)
+        {
+            const int local = id / NXCD;
+            rb = local % nrb;
+            cb = (local / nrb) * NXCD + id % NXCD;
+        }
+        else
+        {
+            const int t = id - full;
+            rb = t % nrb;
+            cb = full / nrb + t / nrb;
+        }
+    }
+    const int m0  = rb * ROWS;
+    const int ns0 = (cb * 4 + wave) * NT;
+
+    // Buffer resources per operand: per-lane offsets stay in VGPRs, the K-step
+    // moves only the scalar offset.
+    constexpr int RSRC3 = 0x00020000;
+    const int nsc = min(ns0, nsub - 1);
+    const __amdgpu_buffer_rsrc_t rb_ = __builtin_amdgcn_make_buffer_rsrc(
+        (void*)(B + (int64_t)nsc * KT * 512), (short)0, (nsub - nsc) * KT * 512, RSRC3);
+    const __amdgpu_buffer_rsrc_t rbs = __builtin_amdgcn_make_buffer_rsrc(
+        (void*)(BScale + (int64_t)(nsc >> 1) * 32 * scaleN_pad), (short)0, 32 * scaleN_pad, RSRC3);
+    const __amdgpu_buffer_rsrc_t ras = __builtin_amdgcn_make_buffer_rsrc(
+        (void*)(AScale + (int64_t)(m0 >> 5) * 32 * scaleN_pad), (short)0, MS * 32 * scaleN_pad, RSRC3);
+    const __amdgpu_buffer_rsrc_t ra = __builtin_amdgcn_make_buffer_rsrc(
+        (void*)(A + (int64_t)m0 * Kp), (short)0, (min(M, m0 + ROWS) - m0) * Kp, RSRC3);
+    int boff[NT];
+    static_for<NT>([&](auto nc) {
+        constexpr int ni = decltype(nc)::value;
+        boff[ni] = __builtin_amdgcn_readfirstlane((min(ns0 + ni, nsub - 1) - nsc) * KT * 512);
+    });
+    const int bshift = NT == 1 ? 8 * (ns0 & 1) : 0;
+
+    // This thread's units of an A chunk: source offset and LDS destination.
+    int asrc[U], adst[U];
+    static_for<U>([&](auto uc) {
+        constexpr int k = decltype(uc)::value;
+        const int u   = tid + 256 * k;
+        const int row = u / (PD * 4);
+        const int c16 = u % (PD * 4);
+        asrc[k] = min(row, M - 1 - m0) * Kp + c16 * 16;
+        adst[k] = row * RB + ((c16 ^ (row & 7)) << 4);
+    });
+    // This lane's fragment rows: LDS row base and swizzle.
+    int arow_base[MT], arow_x[MT];
+    static_for<MT>([&](auto mc) {
+        constexpr int mi = decltype(mc)::value;
+        const int row = mi * 16 + r16;
+        arow_base[mi] = row * RB;
+        arow_x[mi]    = row & 7;
+    });
+
+    uint32_t fab[MT][4], fbb[NT];
+    {
+        const uint8_t* afp = AFactor ? AFactor : A;
+        const uint8_t* bfp = BFactor ? BFactor : B;
+        static_for<MT>([&](auto mc) {
+            constexpr int mi = decltype(mc)::value;
+            for (int i = 0; i < 4; ++i)
+                fab[mi][i] = afp[min(m0 + mi * 16 + g * 4 + i, M - 1)];
+        });
+        static_for<NT>([&](auto nc) {
+            constexpr int ni = decltype(nc)::value;
+            fbb[ni] = bfp[min(ns0 + ni, nsub - 1) * 16 + r16];
+        });
+    }
+
+    i32x4 bf[PD][NT];
+    int   bsd[PD], asd[PD][MS];
+    auto issue_b = [&](auto slot, int ks) __attribute__((always_inline)) {
+        constexpr int j = decltype(slot)::value;
+        ks = min(ks, KS - 1);
+        static_for<NT>([&](auto nc) {
+            constexpr int ni = decltype(nc)::value;
+            bf[j][ni] = __builtin_bit_cast(
+                i32x4, __builtin_amdgcn_raw_buffer_load_b128(rb_, lane * 16, boff[ni] + ks * 1024, 0));
+        });
+        if constexpr (j % 2 == 1)  // the pair's dwords, read after its even step used the old ones
+        {
+            bsd[j - 1] = __builtin_amdgcn_raw_buffer_load_b32(rbs, lane * 4, (ks >> 1) * 256, 0);
+            static_for<MS>([&](auto rc) {
+                constexpr int rg = decltype(rc)::value;
+                asd[j - 1][rg] = __builtin_amdgcn_raw_buffer_load_b32(
+                    ras, lane * 4, rg * 32 * scaleN_pad + (ks >> 1) * 256, 0);
+            });
+        }
+    };
+    i32x4 stage[U];
+    auto load_a = [&](int c) __attribute__((always_inline)) {
+        c = min(c, nchunks - 1);
+        static_for<U>([&](auto uc) {
+            constexpr int k = decltype(uc)::value;
+            stage[k] = __builtin_bit_cast(
+                i32x4, __builtin_amdgcn_raw_buffer_load_b128(ra, asrc[k], c * PD * 64, 0));
+        });
+    };
+    auto store_a = [&](int buf) __attribute__((always_inline)) {
+        static_for<U>([&](auto uc) {
+            constexpr int k = decltype(uc)::value;
+            *reinterpret_cast<i32x4*>(lds + buf * CHUNK + adst[k]) = stage[k];
+        });
+    };
+
+    load_a(0);
+    static_for<PD>([&](auto j) { issue_b(j, decltype(j)::value); });
+    store_a(0);
+
+    f32x4 acc[MT][NT];
+    static_for<MT>([&](auto mc) {
+        static_for<NT>([&](auto nc) {
+            acc[decltype(mc)::value][decltype(nc)::value] = f32x4{0.f, 0.f, 0.f, 0.f};
+        });
+    });
+    for (int c = 0; c < nchunks; ++c)
+    {
+        __syncthreads();  // chunk c is in LDS; nobody still reads the other buffer
+        load_a(c + 1);
+        const uint8_t* lb = lds + (c & 1) * CHUNK;
+        i32x4 afc[PD][MT];
+        static_for<PD>([&](auto jc) {
+            constexpr int j = decltype(jc)::value;
+            static_for<MT>([&](auto mc) {
+                constexpr int mi = decltype(mc)::value;
+                afc[j][mi] = *reinterpret_cast<const i32x4*>(
+                    lb + arow_base[mi] + (((j * 4 + g) ^ arow_x[mi]) << 4));
+            });
+        });
+        static_for<PD>([&](auto jc) {
+            constexpr int j = decltype(jc)::value;
+            i32x4 (&af)[MT] = afc[j];
+            const int sb = bsd[j & ~1] >> bshift;
+            static_for<MT>([&](auto mc) {
+                constexpr int mi = decltype(mc)::value;
+                static_for<NT>([&](auto nc) {
+                    constexpr int ni = decltype(nc)::value;
+                    constexpr int OA = 2 * (j & 1) + (mi & 1);
+                    constexpr int OB = 2 * (j & 1) + (NT == 2 ? ni : 0);
+                    acc[mi][ni] = mfma_fp4_builtin<OA, OB>(acc[mi][ni], af[mi], bf[j][ni],
+                                                           asd[j & ~1][mi / 2], sb);
+                });
+            });
+            issue_b(jc, (c + 1) * PD + j);
+            __builtin_amdgcn_sched_barrier(0);  // keep each refill right behind its step
+        });
+        store_a((c + 1) & 1);
+    }
 
     float fa[MT][4];
     static_for<MT>([&](auto mc) {
@@ -1381,6 +1615,97 @@ bool launch_decode_any(const DecodeCfg& c, const uint8_t* A, const uint8_t* B,
     return false;
 }
 
+// ---- medium path: configuration and launch ----------------------------------
+struct MediumCfg
+{
+    int mt, nt, pd;  // row subtiles per workgroup, column subtiles per wave, K-steps in flight
+};
+
+// Past the decode kernel's M limit, up to MBS_MEDIUM_MAX_M rows, on layers the
+// workgroup kernel cannot fill the GPU with (N < 16384). MBS_MEDIUM="mt,nt,pd"
+// overrides the tile (tuning), "off" disables the medium path.
+bool medium_cfg(int M, int N, int K, MediumCfg& c)
+{
+    static const char* env = getenv("MBS_MEDIUM");
+    static const int min_m = getenv("MBS_MEDIUM_MIN_M") ? atoi(getenv("MBS_MEDIUM_MIN_M")) : 33;
+    static const int max_m = getenv("MBS_MEDIUM_MAX_M") ? atoi(getenv("MBS_MEDIUM_MAX_M")) : 512;
+    static const int cus   = [] {
+        int dev = 0, n = 0;
+        hipGetDevice(&dev);
+        return hipDeviceGetAttribute(&n, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess && n > 0
+                   ? n
+                   : 256;
+    }();
+    if (env && strcmp(env, "off") == 0)
+        return false;
+    if (M < min_m || M > max_m || K % 256 != 0 || N % 16 != 0)
+        return false;
+    if (env && sscanf(env, "%d,%d,%d", &c.mt, &c.nt, &c.pd) == 3)
+        return true;
+    if (N >= 16384)
+        return false;  // wide layers: the decode kernel, then the workgroup kernel
+    // Candidates, smallest tile first, with the workgroups one CU holds at once
+    // (registers). First choice: a grid that fills 3/4 to all of the CUs with one
+    // workgroup each; else the first grid that runs in one round at full occupancy.
+    struct Cand { int mt, nt, pd, occ; };
+    static constexpr Cand cand[] = {{2, 1, 8, 2}, {4, 1, 8, 1}, {4, 2, 8, 1}, {4, 2, 4, 2}};
+    auto wgs = [&](const Cand& k) {
+        return ((M + 16 * k.mt - 1) / (16 * k.mt)) * ((N / 16 + 4 * k.nt - 1) / (4 * k.nt));
+    };
+    const Cand* pick = nullptr;
+    for (int i = 0; i < 3 && !pick; ++i)
+        if (wgs(cand[i]) <= cus && 4 * wgs(cand[i]) >= 3 * cus)
+            pick = &cand[i];
+    for (int i = 0; i < 4 && !pick; ++i)
+        if (wgs(cand[i]) <= cus * cand[i].occ)
+            pick = &cand[i];
+    if (!pick || (M > 384 && pick == &cand[3]))
+        return false;
+    c.mt = pick->mt;
+    c.nt = pick->nt;
+    c.pd = pick->pd;
+    const int KS = K / 128;
+    if (KS % c.pd != 0)
+        c.pd = 4;
+    return KS % c.pd == 0;
+}
+
+template <int MT, int NT, int PD>
+void launch_medium(const uint8_t* A, const uint8_t* B, const uint8_t* AScale,
+                   const uint8_t* BScale, const uint8_t* AFactor, const uint8_t* BFactor,
+                   void* out, int M, int N, int K, int scaleN_pad, hipStream_t stream)
+{
+    const int nrb = (M + 16 * MT - 1) / (16 * MT);
+    const int ncb = (N / 16 + 4 * NT - 1) / (4 * NT);
+    hipLaunchKernelGGL((gemm_a4w4_medium_kernel<MT, NT, PD>), dim3(nrb * ncb), dim3(256), 0,
+                       stream, A, B, AScale, BScale, AFactor, BFactor,
+                       reinterpret_cast<__hip_bfloat16*>(out), M, N, K, scaleN_pad, nrb, ncb);
+}
+
+bool launch_medium_any(const MediumCfg& c, const uint8_t* A, const uint8_t* B,
+                       const uint8_t* AScale, const uint8_t* BScale, const uint8_t* AFactor,
+                       const uint8_t* BFactor, void* out, int M, int N, int K, int scaleN_pad,
+                       hipStream_t stream)
+{
+#define MBS_MEDIUM_CASE(MT_, NT_, PD_)                                                          \
+    if (c.mt == MT_ && c.nt == NT_ && c.pd == PD_)                                              \
+    {                                                                                           \
+        launch_medium<MT_, NT_, PD_>(A, B, AScale, BScale, AFactor, BFactor, out, M, N, K,       \
+                                     scaleN_pad, stream);                                       \
+        return true;                                                                            \
+    }
+    MBS_MEDIUM_CASE(2, 1, 4)
+    MBS_MEDIUM_CASE(2, 1, 8)
+    MBS_MEDIUM_CASE(2, 2, 4)
+    MBS_MEDIUM_CASE(2, 2, 8)
+    MBS_MEDIUM_CASE(4, 1, 4)
+    MBS_MEDIUM_CASE(4, 1, 8)
+    MBS_MEDIUM_CASE(4, 2, 4)
+    MBS_MEDIUM_CASE(4, 2, 8)
+#undef MBS_MEDIUM_CASE
+    return false;
+}
+
 }  // namespace
 
 // Persistent launch of the workgroup kernel: one workgroup per CU (1 wave/SIMD).
@@ -1426,14 +1751,28 @@ bool gemm_a4w4_mxfp4_launch(const uint8_t* A,
                             int            scaleN_pad,
                             void*          stream)
 {
-    // Decode sizes (M <= 128): the memory-bound kernel.
-    {
+    // M <= 32: the decode kernel (K split over the waves of a workgroup); up to
+    // M = 512 the medium kernel (small tiles over the whole K); wide layers
+    // (N >= 16384) keep the decode kernel up to M = 128.
+    auto try_decode = [&] {
         DecodeCfg c;
-        if (decode_cfg(M, N, K, c) &&
-            launch_decode_any(c, A, B, AScale, BScale, AFactor, BFactor, out, M, N, K, scaleN_pad,
+        return decode_cfg(M, N, K, c) &&
+               launch_decode_any(c, A, B, AScale, BScale, AFactor, BFactor, out, M, N, K,
+                                 scaleN_pad, reinterpret_cast<hipStream_t>(stream));
+    };
+    static const int decode_first =
+        getenv("MBS_DECODE_FIRST_M") ? atoi(getenv("MBS_DECODE_FIRST_M")) : 32;
+    if (M <= decode_first && try_decode())
+        return true;
+    {
+        MediumCfg c;
+        if (medium_cfg(M, N, K, c) &&
+            launch_medium_any(c, A, B, AScale, BScale, AFactor, BFactor, out, M, N, K, scaleN_pad,
                               reinterpret_cast<hipStream_t>(stream)))
             return true;
     }
+    if (M > decode_first && try_decode())
+        return true;
     // Grid: one wave (64 threads) per (16*MSUB) x (16*NSUB) output tile.
     auto launch = [&](auto msub, auto nsub) {
         constexpr int MS = decltype(msub)::value;

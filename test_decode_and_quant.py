@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Checks of the decode kernel (M <= 128) and the row-MBS activation quantizer.
+"""Checks of the decode and medium kernels (M <= 512) and the row-MBS activation quantizer.
 
     make gemm && python test_decode_and_quant.py
 
-decode: decode-sized GEMMs (Qwen3-8B layer shapes, small N, K not a multiple of 1024,
-        odd K / 128) with random MBS factor bytes on both sides, one side, or none,
+gemm:   GEMMs with M up to 512 (Qwen3-8B layer shapes, small N, K not a multiple of
+        1024, odd K / 128) with random MBS factor bytes on both sides, one side, or none,
         against the fp32 product of the dequantized operands times 1 / (1 + b/256)
         rounded to bf16. Required: bit-identical.
 quant:  row_mbs_quant against "scale each row by its MBS-S factor in fp32, then AITER's
@@ -42,13 +42,15 @@ def sigma(b):
     return (1.0 / (1.0 + b.double() / 256.0)).float()
 
 
-def check_decode():
+def check_gemm():
     shapes = [("qkv_proj", 6144, 4096), ("o_proj", 4096, 4096), ("gate_up_proj", 24576, 4096),
               ("down_proj", 4096, 12288), ("N=64", 64, 4096), ("N=48", 48, 4096),
               ("K=4608", 4096, 4608), ("K=384", 512, 384), ("K=128", 256, 128)]
     bad = 0
     for name, n, k in shapes:
-        for m in (1, 2, 16, 17, 32, 33, 64, 65, 128):
+        for m in (1, 2, 16, 17, 32, 33, 64, 65, 128, 129, 200, 256, 257, 512):
+            if m > 128 and (k // 128) % 2:
+                continue  # refused past the decode kernel
             g = torch.Generator(device="cuda").manual_seed(m * 131 + n + k)
             x = torch.randn((m, k), generator=g).to(bf16)
             w = torch.randn((n, k), generator=g).to(bf16)
@@ -68,14 +70,14 @@ def check_decode():
                 if not torch.equal(got, want):
                     bad += 1
                     print(f"MISMATCH {name} M={m} factors A={a_f is not None} B={b_f is not None}")
-        print(f"decode {name:13s} N={n:5d} K={k:5d}: M = 1..128 checked", flush=True)
+        print(f"gemm   {name:13s} N={n:5d} K={k:5d}: M = 1..512 checked", flush=True)
     return bad
 
 
 def check_quant():
     bad = 0
-    for m, k in ((1, 4096), (3, 4096), (64, 4096), (300, 4096), (1, 12288), (1024, 12288),
-                 (5, 1024), (7, 64), (2, 40960), (3, 96)):
+    for m, k in ((1, 4096), (3, 4096), (64, 4096), (65, 4096), (300, 4096), (1, 12288),
+                 (16, 12288), (1024, 12288), (5, 1024), (7, 64), (2, 40960), (3, 96), (4, 4128)):
         g = torch.Generator(device="cuda").manual_seed(m * 7 + k)
         x = (torch.randn(m, k, generator=g) * torch.exp(torch.randn(m, k, generator=g))).to(bf16)
         if m > 2:
@@ -97,6 +99,6 @@ def check_quant():
 
 
 if __name__ == "__main__":
-    bad = check_decode() + check_quant()
+    bad = check_gemm() + check_quant()
     print("ALL EXACT" if bad == 0 else f"{bad} MISMATCHES")
     sys.exit(1 if bad else 0)

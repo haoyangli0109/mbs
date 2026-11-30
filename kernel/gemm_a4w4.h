@@ -20,13 +20,15 @@
 // MBS factors (each optional): one uint8 per row of A / of B, plain
 // contiguous [M] / [N]. Byte b means f(b) = 1 / (1 + b/256), applied after
 // the K accumulation as out[m][n] *= f(AFactor[m]) * f(BFactor[n]); a null
-// pointer means f = 1 for that side. All three kernels (workgroup, single-wave,
-// decode) apply them.
+// pointer means f = 1 for that side. All four kernels (workgroup, single-wave,
+// decode, medium) apply them.
 //
-// M <= 128 runs the decode kernel (K % 128 == 0, at most 8 waves x 16 K-steps
-// of 128, i.e. K <= 16384; past M = 32 not the layers with N >= 16384 and
-// K % 1024 == 0, which the workgroup kernel runs faster; MBS_DECODE=off
-// disables it).
+// M <= 32 runs the decode kernel (K % 128 == 0, at most 8 waves x 16 K-steps
+// of 128, i.e. K <= 16384; MBS_DECODE=off disables it); 33 <= M <= 512 the
+// medium kernel (K % 256 == 0, N < 16384, tile size from the grid it gives;
+// MBS_MEDIUM=off disables it). Layers with N >= 16384 keep the decode kernel up
+// to M = 128 (past M = 32 not with K % 1024 == 0, which the workgroup kernel
+// runs faster).
 //
 // `stream` is a hipStream_t passed as void* to keep this header HIP-free.
 // Returns false (nothing launched) if K is not supported: the single-wave
